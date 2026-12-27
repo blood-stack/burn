@@ -1,0 +1,199 @@
+/// `core/style.blood` must match the colour helpers in
+/// `src/render/style.rs` (quotarev) and `status_color` in `src/mobile/cards.rs`.
+/// Every escape string is the Rust output, byte for byte.
+namespace burncore
+
+test "scale_style_colour_ramp_ends" {
+    // Exact stops plus the tie-to-even midpoint of each ramp segment.
+    let ramp: [(f64, str); 9] = [
+        (0.0, "38;2;255;107;107"),
+        (0.30, "38;2;255;150;60"),
+        (0.55, "38;2;227;179;65"),
+        (1.0, "38;2;57;211;83"),
+        (-0.5, "38;2;255;107;107"),
+        (2.0, "38;2;57;211;83"),
+        (0.15, "38;2;255;128;84"),
+        (0.425, "38;2;241;164;62"),
+        (0.775, "38;2;142;195;74"),
+    ]
+    assert ramp.len() == 9
+    for i in 0..ramp.len() {
+        let c = ramp[i]
+        let value: f64 = c.0
+        let want: str = c.1.clone()
+        std.test.assert_eq("ramp case ${i} value ${value}", scale_style(.Some(value), .Some(0.0), .Some(1.0), .None), .Some(want))
+    }
+
+    // Missing positions and an empty range fall back; a missing fallback stays None.
+    std.test.assert_eq("no value", scale_style(.None, .Some(0.0), .Some(1.0), .Some("dim")), .Some("dim"))
+    std.test.assert_eq("no low", scale_style(.Some(0.5), .None, .Some(1.0), .Some("dim")), .Some("dim"))
+    std.test.assert_eq("no high", scale_style(.Some(0.5), .Some(0.0), .None, .Some("dim")), .Some("dim"))
+    std.test.assert_eq("empty range", scale_style(.Some(0.5), .Some(1.0), .Some(1.0), .Some("dim")), .Some("dim"))
+    std.test.assert_eq("inverted range", scale_style(.Some(0.5), .Some(2.0), .Some(1.0), .Some("dim")), .Some("dim"))
+    std.test.assert_eq("no fallback", scale_style(.None, .Some(0.0), .Some(1.0), .None), .None)
+}
+
+test "paint_matches_python_plain_mode" {
+    let cases: [(str, Option<str>, bool, bool, str); 9] = [
+        ("abc", .None, false, true, "abc"),
+        ("abc", .Some("green"), true, true, "abc"),
+        ("abc", .Some("green"), false, false, "abc"),
+        ("abc", .Some(""), false, true, "abc"),
+        ("abc", .Some("green"), false, true, "\u{1b}[38;2;57;211;83mabc\u{1b}[0m\u{1b}[38;2;230;237;243m"),
+        ("abc", .Some("yellow"), false, true, "\u{1b}[38;2;227;179;65mabc\u{1b}[0m\u{1b}[38;2;230;237;243m"),
+        ("abc", .Some("bold"), false, true, "\u{1b}[1;38;2;230;237;243mabc\u{1b}[0m\u{1b}[38;2;230;237;243m"),
+        ("abc", .Some("38;2;1;2;3"), false, true, "\u{1b}[38;2;1;2;3mabc\u{1b}[0m\u{1b}[38;2;230;237;243m"),
+        ("abc", .Some("wat"), false, true, "\u{1b}[watmabc\u{1b}[0m\u{1b}[38;2;230;237;243m"),
+    ]
+    assert cases.len() == 9
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("paint case ${i} style ${c.1}", paint(c.0, c.1, c.2, c.3), c.4)
+    }
+}
+
+test "paint_background_line_pads_to_width" {
+    let base = "\u{1b}[38;2;230;237;243m"
+    let reset = "\u{1b}[0m"
+    let cases: [(str, u64, str); 9] = [
+        ("abc", 5u64, "\u{1b}[38;2;230;237;243mabc  \u{1b}[0m"),
+        ("abc", 3u64, "\u{1b}[38;2;230;237;243mabc\u{1b}[0m"),
+        ("abc", 1u64, "\u{1b}[38;2;230;237;243mabc\u{1b}[0m"),
+        ("", 3u64, "\u{1b}[38;2;230;237;243m   \u{1b}[0m"),
+        ("\u{1b}[38;2;230;237;243mabc\u{1b}[0m", 5u64, "\u{1b}[38;2;230;237;243mabc  \u{1b}[0m"),
+        ("\u{65E5}\u{672C}", 6u64, "\u{1b}[38;2;230;237;243m\u{65E5}\u{672C}  \u{1b}[0m"),
+        ("\u{1b}[38;2;230;237;243m\u{1b}[31mred\u{1b}[0m x\u{1b}[0m", 7u64,
+         "\u{1b}[38;2;230;237;243m\u{1b}[31mred\u{1b}[0m x  \u{1b}[0m"),
+        // No trailing reset, so the line is wrapped whole.
+        ("\u{1b}[38;2;230;237;243ma\u{1b}[0mbc", 4u64,
+         "\u{1b}[38;2;230;237;243m\u{1b}[38;2;230;237;243ma\u{1b}[0mbc \u{1b}[0m"),
+        // Only the empty body is left after both markers.
+        ("\u{1b}[38;2;230;237;243m\u{1b}[0m", 2u64, "\u{1b}[38;2;230;237;243m  \u{1b}[0m"),
+    ]
+    assert cases.len() == 9
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("background case ${i} width ${c.1}", paint_background_line(c.0, c.1), c.2)
+    }
+    assert base.len > 0u64
+    assert reset.len > 0u64
+}
+
+test "status_color_matches_python_rows" {
+    let cases: [(str, Option<str>); 13] = [
+        ("USE NOW (EXPIRING)", .Some("green")),
+        ("SURPLUS", .Some("green")),
+        ("ON PACE", .Some("green")),
+        ("THROTTLE", .Some("red")),
+        ("INFO", .Some("cyan")),
+        ("NO DATA", .Some("yellow")),
+        ("UNKNOWN", .Some("yellow")),
+        ("FREE", .Some("green")),
+        ("EXHAUSTED", .Some("red")),
+        ("DISABLED", .Some("yellow")),
+        ("BUFFER", .Some("yellow")),
+        ("JUNK", .None),
+        ("", .None),
+    ]
+    assert cases.len() == 13
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("status case ${i} ${c.0}", status_color(c.0), c.1)
+    }
+}
+
+test "pace_colors_match_python_boundaries" {
+    let colors: [(Option<f64>, Option<str>); 8] = [
+        (.None, .None),
+        (.Some(0.0), .Some("green")),
+        (.Some(0.8499), .Some("green")),
+        (.Some(0.85), .Some("yellow")),
+        (.Some(1.0), .Some("yellow")),
+        (.Some(1.25), .Some("yellow")),
+        (.Some(1.2501), .Some("red")),
+        (.Some(5.0), .Some("red")),
+    ]
+    assert colors.len() == 8
+    for i in 0..colors.len() {
+        let c = colors[i]
+        std.test.assert_eq("pace_color case ${i} value ${c.0}", pace_color(c.0), c.1)
+    }
+
+    // Pace cells: over-pace first, then full headroom, then the log-scale push tail.
+    let cells: [(str, Option<f64>, Option<str>); 14] = [
+        ("full headroom", .None, .Some("38;2;40;255;100")),
+        ("full headroom", .Some(1.3), .Some("red")),
+        ("push 1.0x", .None, .Some("38;2;227;179;65")),
+        ("push 1.5x", .None, .Some("38;2;142;195;74")),
+        ("Push 2.0x", .None, .Some("38;2;57;211;83")),
+        ("push 4x", .None, .Some("38;2;54;220;86")),
+        ("push 64x", .None, .Some("38;2;40;255;100")),
+        ("push 75x", .None, .Some("38;2;40;255;100")),
+        ("push 0.5x", .None, .Some("38;2;227;179;65")),
+        ("43%", .None, .None),
+        ("43%", .Some(0.9), .Some("yellow")),
+        ("43%", .Some(2.0), .Some("red")),
+        ("push 1x", .Some(0.9), .Some("38;2;227;179;65")),
+        ("push 1.0x", .Some(0.5), .Some("38;2;227;179;65")),
+    ]
+    assert cells.len() == 14
+    for i in 0..cells.len() {
+        let c = cells[i]
+        std.test.assert_eq("pace_cell_color case ${i} ${c.0}", pace_cell_color(c.0, c.1), c.2)
+    }
+}
+
+test "cell_scanners_match_python" {
+    let pct_cases: [(str, Option<f64>); 10] = [
+        ("", .None),
+        ("abc", .None),
+        ("50%", .Some(50.0)),
+        ("50.5%", .Some(50.5)),
+        ("used 12.3% now 99%", .Some(12.3)),
+        ("12.3 %", .None),
+        ("-5%", .Some(5.0)),
+        ("99", .None),
+        ("50%.5", .Some(50.0)),
+        ("1.2.3%", .Some(3.0)),
+    ]
+    assert pct_cases.len() == 10
+    for i in 0..pct_cases.len() {
+        let c = pct_cases[i]
+        std.test.assert_eq("cell_pct case ${i} ${c.0}", cell_pct(c.0), c.1)
+    }
+
+    let x_cases: [(str, Option<f64>); 9] = [
+        ("", .None),
+        ("x1", .None),
+        ("push 34x", .Some(34.0)),
+        ("push 1.5x", .Some(1.5)),
+        ("push 1.5 x", .Some(1.5)),
+        ("1x2", .Some(1.0)),
+        ("34\u{00d7}", .None),
+        ("push 1.5xg", .Some(1.5)),
+        ("0.5x", .Some(0.5)),
+    ]
+    assert x_cases.len() == 9
+    for i in 0..x_cases.len() {
+        let c = x_cases[i]
+        std.test.assert_eq("cell_x case ${i} ${c.0}", cell_x(c.0), c.1)
+    }
+
+    let duration_cases: [(str, Option<f64>); 10] = [
+        ("", .None),
+        ("abc", .None),
+        ("5d 4h", .Some(124.0)),
+        ("1h 30m", .Some(1.5)),
+        ("45m", .Some(0.75)),
+        ("2.5d", .Some(60.0)),
+        ("1d2h", .Some(26.0)),
+        ("1 h", .Some(1.0)),
+        ("5 days", .Some(120.0)),
+        ("10", .None),
+    ]
+    assert duration_cases.len() == 10
+    for i in 0..duration_cases.len() {
+        let c = duration_cases[i]
+        std.test.assert_eq("cell_duration_hours case ${i} ${c.0}", cell_duration_hours(c.0), c.1)
+    }
+}

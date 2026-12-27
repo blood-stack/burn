@@ -5,21 +5,298 @@ pub const TERMINAL_BASE: str = "\u{1b}[38;2;230;237;243m"
 
 pub const TERMINAL_RESET: str = "\u{1b}[0m"
 
+/// ANSI style name to raw SGR fragment; unknown styles pass through unchanged.
+priv fn ansi_code(style: str) -> str {
+    let ansi: [(str, str); 7] = [
+        ("green", "38;2;57;211;83"),
+        ("yellow", "38;2;227;179;65"),
+        ("orange", "38;2;255;150;60"),
+        ("red", "38;2;255;107;107"),
+        ("cyan", "38;2;88;166;255"),
+        ("dim", "38;2;139;148;158"),
+        ("bold", "1;38;2;230;237;243"),
+    ]
+    for (name, code) in ansi {
+        if name == style { return code.clone() }
+    }
+    style.clone()
+}
+
 /// ANSI code for a lane status; `.None` when the status has no colour.
-pub fn status_color(status: str) -> Option<str> { unported() }
+pub fn status_color(status: str) -> Option<str> {
+    let colors: [(str, str); 11] = [
+        ("USE NOW (EXPIRING)", "green"),
+        ("SURPLUS", "green"),
+        ("ON PACE", "green"),
+        ("THROTTLE", "red"),
+        ("INFO", "cyan"),
+        ("NO DATA", "yellow"),
+        ("UNKNOWN", "yellow"),
+        ("FREE", "green"),
+        ("EXHAUSTED", "red"),
+        ("DISABLED", "yellow"),
+        ("BUFFER", "yellow"),
+    ]
+    for (name, color) in colors {
+        if name == status { return .Some(color.clone()) }
+    }
+    .None
+}
 
-pub fn paint(text: str, style: Option<str>, plain: bool, color: bool) -> str { unported() }
+/// Python `paint`: color a fragment and reopen the terminal background color.
+pub fn paint(text: str, style: Option<str>, plain: bool, color: bool) -> str {
+    match style {
+        .Some(value) => {
+            if !plain && color && value.len > 0u64 {
+                let code = ansi_code(value)
+                return "\u{1b}[${code}m${text}${TERMINAL_RESET}${TERMINAL_BASE}"
+            }
+            text.clone()
+        }
+        .None => text.clone()
+    }
+}
 
-pub fn scale_style(value: Option<f64>, low: Option<f64>, high: Option<f64>, fallback: Option<str>) -> Option<str> { unported() }
+/// Python `style_rgb`: truecolor channels of a style name or raw SGR fragment.
+priv fn style_rgb(style: str) -> [f64; 3] {
+    let code = ansi_code(style)
+    let parts = std.text.split(code, ";")
+    let count = parts.len()
+    let start: u64 = if count >= 3u64 { count - 3u64 } else { 0u64 }
+    let channels: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3u64 {
+        if start + i < count {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(parts[start + i].clone())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            channels[i] = parsed ?? 0.0
+        }
+    }
+    channels
+}
 
-pub fn pace_color(burn: Option<f64>) -> Option<str> { unported() }
+/// Python `mix_style`: blend two palette styles; 0 keeps `style0`, 1 gives `style1`.
+priv fn mix_style(style0: str, style1: str, frac: f64) -> str {
+    let fraction = std.num.clamp(frac, 0.0, 1.0)
+    let rgb0 = style_rgb(style0)
+    let rgb1 = style_rgb(style1)
+    let text = "38;2;"
+    for channel in 0u64..3u64 {
+        if channel > 0u64 { text.push(";") }
+        let mixed = rgb0[channel] + (rgb1[channel] - rgb0[channel]) * fraction
+        text.push(std.text.fmt_f64_fixed_ties_even(mixed, 0u64))
+    }
+    text
+}
 
-pub fn pace_cell_color(text: str, burn: Option<f64>) -> Option<str> { unported() }
+/// Python `scale_style`: a spreadsheet-style heat scale, highest value green.
+pub fn scale_style(value: Option<f64>, low: Option<f64>, high: Option<f64>, fallback: Option<str>) -> Option<str> {
+    let v = match value {
+        .Some(x) => x
+        .None => return fallback.clone()
+    }
+    let lo = match low {
+        .Some(x) => x
+        .None => return fallback.clone()
+    }
+    let hi = match high {
+        .Some(x) => x
+        .None => return fallback.clone()
+    }
+    if hi <= lo { return fallback.clone() }
+    let pos = std.num.clamp((v - lo) / (hi - lo), 0.0, 1.0)
+    let stops: [(f64, str); 4] = [
+        (0.0, "red"),
+        (0.30, "orange"),
+        (0.55, "yellow"),
+        (1.0, "green"),
+    ]
+    for index in 1u64..4u64 {
+        let pos1: f64 = stops[index].0
+        if pos <= pos1 {
+            let pos0: f64 = stops[index - 1u64].0
+            let style0: str = stops[index - 1u64].1.clone()
+            let style1: str = stops[index].1.clone()
+            let span = pos1 - pos0
+            let frac: f64 = if span <= 0.0 { 0.0 } else { (pos - pos0) / span }
+            return .Some(mix_style(style0, style1, frac))
+        }
+    }
+    .Some(ansi_code("green"))
+}
 
-pub fn cell_pct(text: str) -> Option<f64> { unported() }
+/// Python `pace_color`.
+pub fn pace_color(burn: Option<f64>) -> Option<str> {
+    match burn {
+        .Some(value) => {
+            if value < 0.85 { .Some("green") } else if value <= 1.25 { .Some("yellow") } else { .Some("red") }
+        }
+        .None => .None
+    }
+}
 
-pub fn cell_x(text: str) -> Option<f64> { unported() }
+/// Full-green top of the spare-capacity ramp.
+priv const PACE_TOP_GREEN: str = "38;2;40;255;100"
 
-pub fn cell_duration_hours(text: str) -> Option<f64> { unported() }
+/// Python `pace_cell_color`: colour a Pace cell by headroom, not raw rank.
+/// `push Nx` is spare capacity: hold (N <= 1x) is yellow and the gradient
+/// reaches full green by `push 2.0x`, then keeps brightening on a log scale
+/// up to `push 64x`, so `push 75x` reads far greener than `push 2.0x` and no
+/// push can turn an ordinary lane red. Over-pace (`Nx fast`) stays red.
+pub fn pace_cell_color(text: str, burn: Option<f64>) -> Option<str> {
+    match burn {
+        .Some(value) => if value > 1.25 { return .Some("red") }
+        .None => {}
+    }
+    let lowered = std.text.lower(text)
+    if lowered.contains("full headroom") { return .Some(PACE_TOP_GREEN) }
+    if lowered.contains("push") {
+        if cell_x(text) is .Some(room) {
+            if room <= 2.0 {
+                return .Some(mix_style("yellow", "green", (room - 1.0) / (2.0 - 1.0)))
+            }
+            return .Some(mix_style("green", PACE_TOP_GREEN, std.f64.ln(room / 2.0) / std.f64.ln(64.0 / 2.0)))
+        }
+    }
+    match pace_color(burn) {
+        .Some(color) => .Some(color)
+        .None => .None
+    }
+}
 
-pub fn paint_background_line(line: str, width: u64) -> str { unported() }
+/// Python `cell_pct`: first percentage written in a cell.
+pub fn cell_pct(text: str) -> Option<f64> {
+    let bytes: [u8] = text
+    let index: u64 = 0
+    while index < bytes.len {
+        if !std.text.is_ascii_digit(bytes[index]) {
+            index = index + 1u64
+            continue
+        }
+        let start = index
+        while index < bytes.len && std.text.is_ascii_digit(bytes[index]) {
+            index = index + 1u64
+        }
+        if index < bytes.len && bytes[index] == 46u8 {
+            index = index + 1u64
+            while index < bytes.len && std.text.is_ascii_digit(bytes[index]) {
+                index = index + 1u64
+            }
+        }
+        if index < bytes.len && bytes[index] == 37u8 {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(text[start..index].clone())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+/// Python `cell_x`: first multiple written in a cell, as in `push 34x`.
+pub fn cell_x(text: str) -> Option<f64> {
+    let bytes: [u8] = text
+    let index: u64 = 0
+    while index < bytes.len {
+        if !std.text.is_ascii_digit(bytes[index]) {
+            index = index + 1u64
+            continue
+        }
+        let start = index
+        while index < bytes.len && std.text.is_ascii_digit(bytes[index]) {
+            index = index + 1u64
+        }
+        if index < bytes.len && bytes[index] == 46u8 {
+            index = index + 1u64
+            while index < bytes.len && std.text.is_ascii_digit(bytes[index]) {
+                index = index + 1u64
+            }
+        }
+        let after = index
+        while after < bytes.len && std.text.is_ascii_space(bytes[after]) {
+            after = after + 1u64
+        }
+        if after < bytes.len && bytes[after] == 120u8 {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(text[start..index].clone())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+/// Hours per one duration unit byte, or `.None` for anything but `d`, `h` or `m`.
+priv fn duration_factor(byte: u8) -> Option<f64> {
+    if byte == 100u8 {
+        .Some(24.0)
+    } else if byte == 104u8 {
+        .Some(1.0)
+    } else if byte == 109u8 {
+        .Some(1.0 / 60.0)
+    } else {
+        .None
+    }
+}
+
+/// Python `cell_duration_hours`: `5d 4h` -> 124.0 hours.
+pub fn cell_duration_hours(text: str) -> Option<f64> {
+    let bytes: [u8] = text
+    let index: u64 = 0
+    let total: f64 = 0.0
+    let found = false
+    while index < bytes.len {
+        if !std.text.is_ascii_digit(bytes[index]) {
+            index = index + 1u64
+            continue
+        }
+        let start = index
+        while index < bytes.len && std.text.is_ascii_digit(bytes[index]) {
+            index = index + 1u64
+        }
+        if index < bytes.len && bytes[index] == 46u8 {
+            index = index + 1u64
+            while index < bytes.len && std.text.is_ascii_digit(bytes[index]) {
+                index = index + 1u64
+            }
+        }
+        let unit_at = index
+        let mut_unit_at: u64 = unit_at
+        while mut_unit_at < bytes.len && std.text.is_ascii_space(bytes[mut_unit_at]) {
+            mut_unit_at = mut_unit_at + 1u64
+        }
+        let factor: Option<f64> = if mut_unit_at < bytes.len { duration_factor(bytes[mut_unit_at]) } else { .None }
+        if factor is .Some(scale) {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(text[start..index].clone())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if parsed is .Some(value) {
+                total = total + value * scale
+                found = true
+                index = mut_unit_at + 1u64
+                continue
+            }
+        }
+    }
+    if found { .Some(total) } else { .None }
+}
+
+/// Python `paint_background_line`: pad a rendered watch line to `width` cells.
+pub fn paint_background_line(line: str, width: u64) -> str {
+    let visible = dwidth(strip_ansi(line))
+    let gap: u64 = if width > visible { width - visible } else { 0u64 }
+    let padding = std.text.repeat(" ", gap)
+    if line.starts_with(TERMINAL_BASE) && line.ends_with(TERMINAL_RESET) && line.len >= TERMINAL_BASE.len + TERMINAL_RESET.len {
+        let body = line[TERMINAL_BASE.len..line.len - TERMINAL_RESET.len].clone()
+        return "${TERMINAL_BASE}${body}${padding}${TERMINAL_RESET}"
+    }
+    "${TERMINAL_BASE}${line}${padding}${TERMINAL_RESET}"
+}
