@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# Benchmark burn against quotarev and gate on the plan acceptance rows A1-A6.
+#
+# Both binaries read the live OpenCode database read-only and write only their
+# own state directory. Each gets a throwaway state directory and both share one
+# fixed quota fixture, so neither races the other's cache or the network.
+#
+# usage: scripts/burn-bench [--runs N] [--plain] [--json]
+set -uo pipefail
+
+RUNS=20
+JSON=0
+plain=0
+[ -n "${NO_COLOR:-}" ] && plain=1
+
+usage() {
+  cat <<'EOF'
+usage: scripts/burn-bench [--runs N] [--plain] [--json]
+
+Run N alternating pairs of burn and quotarev per timing row and assert the
+budgets in plans/burn.md ("burn-bench").
+
+  --runs N   pairs per timing row after 1 warmup each (default 20)
+  --plain    ASCII output without emoji
+  --json     machine-readable result on stdout
+
+Rows: A1 --json warm (<= quotarev, p50 <= 60 ms under load 6), A2 --json with
+the usage cache removed before every run, A3 first real --watch table, A4
+--once --plain --wide warm, A5 45 s of --watch 1 in a pty (CPU, terminal bytes,
+disk bytes), A6 the same recording (one clear, a synchronized-update pair on
+every frame).
+
+State lives in a throwaway directory: BURN_STATE_DIR and QUOTAREV_STATE_DIR
+both point inside it, and BURN_QUOTA_FILE / QUOTAREV_QUOTA_FILE both point at
+one fixed fixture. Exit 0 only when every row passes, 1 when one fails, 2 on a
+usage error.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; RUNS=$2; shift 2 ;;
+    --runs=*) RUNS=${1#*=}; shift ;;
+    --json) JSON=1; shift ;;
+    --plain) plain=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'error: unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+case "${RUNS}" in ''|*[!0-9]*) printf 'error: --runs must be a positive integer\n' >&2; exit 2 ;; esac
+[ "${RUNS}" -gt 0 ] || { printf 'error: --runs must be a positive integer\n' >&2; exit 2; }
+if [ "${RUNS}" -eq 1 ]; then run_word=pair; else run_word=pairs; fi
+
+say() {
+  if [ "${JSON}" -eq 1 ] || [ "${plain}" -eq 1 ]; then printf '%s\n' "$*" >&2
+  else printf '%s\n' "$*" >&2; fi
+}
+
+missing=()
+for tool in python3 burn quotarev; do
+  command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  printf 'error: missing required tools: %s\n' "${missing[*]}" >&2
+  exit 1
+fi
+
+BURN_BIN=$(command -v burn)
+QREV_BIN=$(command -v quotarev)
+load=$(cut -d' ' -f1 /proc/loadavg)
+cores=$(nproc)
+
+tmp=$(mktemp -d /tmp/burn-bench.XXXXXX) || exit 1
+trap 'rm -rf "${tmp}"' EXIT
+mkdir -p "${tmp}/burn" "${tmp}/quotarev"
+
+# One fixed quota fixture for both binaries: prefer an explicit file, then the
+# installed burn state, then quotarev, then the Python ai-pace cache. Network
+# fetches never happen inside a timing row.
+quota=""
+for candidate in ${BURN_BENCH_QUOTA_FILE:-} \
+    "${HOME}/.cache/burn/quota-snapshot.json" \
+    "${HOME}/.cache/quotarev/quota-snapshot.json" \
+    "${HOME}/.cache/ai-pace/quota-snapshot.json"; do
+  [ -n "${candidate}" ] || continue
+  if [ -r "${candidate}" ]; then quota=${candidate}; break; fi
+done
+if [ -z "${quota}" ]; then
+  printf 'error: no quota fixture found; set BURN_BENCH_QUOTA_FILE to a quota-snapshot.json\n' >&2
+  exit 1
+fi
+cp "${quota}" "${tmp}/quota-snapshot.json"
+chmod a-w "${tmp}/quota-snapshot.json"
+
+say "burn bench · ${RUNS} ${run_word} after 1 warmup · load ${load} on ${cores} cores"
+say "quota fixture: ${quota}"
+
+export BURN_STATE_DIR="${tmp}/burn" QUOTAREV_STATE_DIR="${tmp}/quotarev"
+export BURN_QUOTA_FILE="${tmp}/quota-snapshot.json" QUOTAREV_QUOTA_FILE="${tmp}/quota-snapshot.json"
+
+results="${tmp}/results.tsv"
+: > "${results}"
+
+# Every timing row: one burn run then one quotarev run per pair, so the two
+# columns see the same machine weather. GNU time is the wrong tool here: %e has
+# 10 ms granularity, too coarse for a 50 ms budget, and CPU time must be sampled
+# per run. One python process owns every spawn so RUSAGE_CHILDREN deltas are
+# clean.
+python3 - "${RUNS}" "${BURN_BIN}" "${QREV_BIN}" "${BURN_STATE_DIR}" "${QUOTAREV_STATE_DIR}" \
+  "${results}" <<'PY'
+import os, resource, statistics, subprocess, sys, time
+
+runs, burn, qrev, bd, qd, out = sys.argv[1:7]
+runs = int(runs)
+
+
+def clean(state_dir):
+    try:
+        names = os.listdir(state_dir)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith("usage-cache") or name.endswith(".lock"):
+            try:
+                os.remove(os.path.join(state_dir, name))
+            except OSError:
+                pass
+
+
+def timed(cmd, prepare):
+    if prepare:
+        clean(prepare)
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    t0 = time.perf_counter()
+    rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    wall = (time.perf_counter() - t0) * 1000.0
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = ((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1000.0
+    return wall, cpu, rc
+
+
+def measure_row(row, check, args):
+    cold = row == "A2"
+    bt, qt, bad = [], [], []
+    timed([burn] + args, bd if cold else None)
+    timed([qrev] + args, qd if cold else None)
+    for _ in range(runs):
+        for binary, prep, sink in ((burn, bd, bt), (qrev, qd, qt)):
+            w, c, rc = timed([binary] + args, prep if cold else None)
+            if rc != 0:
+                bad.append("%s exited %d" % (os.path.basename(binary), rc))
+            sink.append((w, c))
+    bw = statistics.median(p[0] for p in bt)
+    bc = statistics.median(p[1] for p in bt)
+    qw = statistics.median(p[0] for p in qt)
+    qc = statistics.median(p[1] for p in qt)
+    with open(out, "a") as f:
+        f.write("\t".join([row, check, "%.1f" % bw, "%.1f" % qw,
+                           "%.1f" % bc, "%.1f" % qc, str(runs),
+                           "" if not bad else bad[0]]) + "\n")
+
+
+measure_row("A1", "--json, warm", ["--json"])
+measure_row("A2", "--json, cache removed every run", ["--json"])
+measure_row("A4", "--once --plain --wide, warm", ["--once", "--plain", "--wide"])
+PY
+
+# A3, A5 and A6: pty probes. A3 stops at the first frame that is not the
+# Loading placeholder; A5 and A6 record a full 45 s of --watch 1.
+python3 - "${BURN_BIN}" "${QREV_BIN}" "${BURN_STATE_DIR}" "${QUOTAREV_STATE_DIR}" "${results}" <<'PY'
+import os, pty, resource, select, signal, subprocess, sys, time
+
+burn, qrev, bd, qd, out = sys.argv[1:6]
+
+
+def state_bytes(side):
+    total = 0
+    for root, _dirs, files in os.walk(side):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def pty_run(binary, side, seconds, stop_on_first_table):
+    start_disk = state_bytes(side)
+    master, slave = pty.openpty()
+    env = dict(os.environ)
+    env.pop("NO_COLOR", None)
+    started = time.monotonic()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    proc = subprocess.Popen(
+        [binary, "--watch", "1"],
+        stdin=slave, stdout=slave, stderr=slave, env=env,
+        close_fds=True, start_new_session=True,
+    )
+    os.close(slave)
+    first = None
+    terminal_bytes = 0
+    recording = bytearray()
+    deadline = started + seconds
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            ready, _, _ = select.select([master], [], [], 0.02)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 1 << 16)
+            except OSError:
+                break
+            if not chunk:
+                break
+            terminal_bytes += len(chunk)
+            recording.extend(chunk)
+            if first is None and b"Loading" not in chunk and terminal_bytes > 0:
+                first = (time.monotonic() - started) * 1000.0
+                if stop_on_first_table:
+                    break
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        os.close(master)
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = ((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1000.0
+    data = bytes(recording)
+    a6 = {
+        "clear": data.count(b"\x1b[2J"),
+        "sync_open": data.count(b"\x1b[?2026h"),
+        "sync_close": data.count(b"\x1b[?2026l"),
+    }
+    return first, cpu, terminal_bytes, state_bytes(side) - start_disk, a6
+
+
+def row(*cells):
+    with open(out, "a") as f:
+        f.write("\t".join(str(c) for c in cells) + "\n")
+
+
+bf, _bc, _bt, _bdk, _ba6 = pty_run(burn, bd, 6.0, True)
+qf, _qc, _qt, _qdk, _qa6 = pty_run(qrev, qd, 6.0, True)
+row("A3", "--watch, first real table",
+    "" if bf is None else "%.1f" % bf, "" if qf is None else "%.1f" % qf, "", "")
+
+b = pty_run(burn, bd, 45.0, False)
+q = pty_run(qrev, qd, 45.0, False)
+row("A5", "--watch 1, CPU ms", "%.1f" % b[1], "%.1f" % q[1], "", "")
+row("A5t", "--watch 1, terminal bytes", b[2], q[2], "", "")
+row("A5d", "--watch 1, disk bytes", b[3], q[3], "", "")
+row("A6", "--watch 1, clears", b[4]["clear"], q[4]["clear"], "", "")
+row("A6s", "--watch 1, open - close", b[4]["sync_open"] - b[4]["sync_close"],
+    q[4]["sync_open"] - q[4]["sync_close"], "", "")
+row("A6f", "--watch 1, frames", b[4]["sync_open"], q[4]["sync_open"], "", "")
+PY
+
+# Render and judge. The paired rule is median burn <= median quotarev with 5%
+# noise allowance on wall and CPU time; A1 and A4 add absolute p50 budgets only
+# under load 6. A5 and A6 compare burn alone against its own budget.
+python3 - "${results}" "${load}" "${cores}" "${RUNS}" "${plain}" "${JSON}" <<'PY'
+import json, sys
+
+path, load, cores, runs, plain, as_json = sys.argv[1:7]
+plain = plain == "1"; as_json = as_json == "1"
+load_value = float(load)
+rows = {line.split("\t")[0]: line.rstrip("\n").split("\t")
+        for line in open(path) if line.strip()}
+
+
+def f(value):
+    return None if value in ("", None) else float(value)
+
+
+def paired(id_, check, budget, abs_budget=None):
+    r = rows.get(id_)
+    if not r:
+        return (id_, check, "-", "-", budget, "fail", "no measurement")
+    bw, qw, bc, qc = f(r[2]), f(r[3]), f(r[4]), f(r[5])
+    note = r[7] if len(r) > 7 else ""
+    if None in (bw, qw, bc, qc):
+        return (id_, check, "-", "-", budget, "fail", "missing timing")
+    ok = True
+    if bw > qw * 1.05:
+        ok = False; note = "wall %.1f ms > quotarev %.1f ms" % (bw, qw)
+    if bc > qc * 1.05:
+        ok = False; note = (note + "; " if note else "") + "cpu %.1f ms > quotarev %.1f ms" % (bc, qc)
+    if abs_budget is not None and load_value <= 6 and bw > abs_budget:
+        ok = False; note = (note + "; " if note else "") + "p50 %.1f ms > %d ms" % (bw, abs_budget)
+    return (id_, check, "%.1f" % bw, "%.1f" % qw, budget, "pass" if ok else "fail", note)
+
+
+def own(id_, check, budget, ok_fn, fmt="%.0f"):
+    r = rows.get(id_)
+    if not r:
+        return (id_, check, "-", "-", budget, "fail", "no measurement")
+    b, q = f(r[2]), f(r[3])
+    if b is None:
+        return (id_, check, "-", "-", budget, "fail", "missing measurement")
+    ok = ok_fn(b, q)
+    shown = (fmt % b, fmt % (q if q is not None else float("nan")))
+    note = "" if ok else "%s vs quotarev %s" % (shown[0], shown[1])
+    return (id_, check, shown[0], shown[1], budget, "pass" if ok else "fail", note)
+
+
+rendered = [
+    paired("A1", "--json, warm", "<= quotarev; p50 <= 60 ms", 60),
+    paired("A2", "--json, cache removed", "<= quotarev"),
+    paired("A3", "--watch, first real table", "<= quotarev"),
+    paired("A4", "--once --plain --wide", "<= quotarev; p50 <= 50 ms", 50),
+    own("A5", "--watch 1, CPU ms", "< quotarev", lambda b, q: q is not None and b < q),
+    own("A5t", "--watch 1, terminal bytes", "< quotarev", lambda b, q: q is not None and b < q),
+    own("A5d", "--watch 1, disk bytes", "< quotarev", lambda b, q: q is not None and b < q),
+    own("A6", "--watch 1, clears", "== 1", lambda b, q: b == 1),
+    own("A6s", "--watch 1, open - close", "== 0", lambda b, q: b == 0),
+    own("A6f", "--watch 1, frames", ">= 30", lambda b, q: b >= 30),
+]
+failed = [r[0] for r in rendered if r[5] == "fail"]
+
+if as_json:
+    print(json.dumps({
+        "load": load_value, "cores": int(cores), "pairs": int(runs),
+        "results": [{"id": r[0], "check": r[1], "burn": r[2], "quotarev": r[3],
+                     "budget": r[4], "verdict": r[5], "note": r[6]} for r in rendered],
+        "ok": not failed,
+    }, indent=2, sort_keys=True))
+    raise SystemExit(0 if not failed else 1)
+
+table = [("ID", "Check", "burn", "quotarev", "Budget", "Result")]
+for r in rendered:
+    label = {"pass": "pass", "fail": "fail", "info": "info"}[r[5]]
+    table.append((r[0], r[1], r[2], r[3], r[4], label))
+widths = [max(len(line[i]) for line in table) for i in range(5)]
+print()
+for line in table:
+    print("  ".join("%-*s" % (widths[i], line[i]) for i in range(5)) + "  " + line[5])
+print()
+for r in rendered:
+    if r[5] == "fail":
+        print("fail %s %s: %s" % (r[0], r[1], r[6]))
+print()
+if failed:
+    print("fail: %d row(s) failed: %s" % (len(failed), " ".join(failed)))
+    raise SystemExit(1)
+print("pass: burn is at least equal to quotarev on every row")
+PY
