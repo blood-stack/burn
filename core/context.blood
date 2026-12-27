@@ -1,6 +1,241 @@
-/// Routing text for agent prompts.
+/// Routing text for agent prompts, from `src/context.rs`.
 namespace burncore
 
-pub fn context_block(state: State) -> str { unported() }
+/// Output-style rule injected into every routing context.
+priv const CAVEMAN_RULE: str = "Output style: caveman. Load and follow the `caveman` skill for every reply, including Plan mode; keep technical terms exact and commands unchanged."
 
-pub fn for_harness(state: State, harness: str) -> str fails { BurnError } { unported() }
+/// The rendered routing block, from Python `context_block`. The guard and limits
+/// lines go above the last three rules, which is Python's `insert(-3, ...)`.
+pub fn context_block(state: State) -> str {
+    let text: str = ""
+    text.push("<!-- ai-pace:start -->\n")
+    text.push("# ai-pace routing context\n")
+    text.push("Generated: ${state.toronto} \u{b7} Z.ai ${state.zai_window}\n")
+    text.push("${CAVEMAN_RULE}\n")
+    text.push("\n")
+    text.push("Active roles:\n")
+    text.push("- Editor / quick coding: ${state.roles.editor.model} (${state.roles.editor.abbr})\n")
+    text.push("- Planning / architecture: ${state.roles.planning.command}\n")
+    text.push("- Vision / feature slice: ${state.roles.vision.command}\n")
+    text.push("- Overflow / subagents / overnight: ${state.roles.overflow.model}\n")
+    text.push("\n")
+    text.push("Rules:\n")
+    text.push("- Interactive daily driver: ${OPENDESIGN_ECO} (oc); explicit free Flash: ${FREE_FLASH} (ocf); paid Go fallback: ${GO_FLASH} (ocd).\n")
+    text.push("- Free Flash uses its own daily quota for explicit ocf launches; paid Go Flash uses its independent 5h/weekly/monthly quota for ocd.\n")
+    text.push("- Free pool: ${free_pool_line(state.free_pool)}; paid Go Flash is fallback only.\n")
+    text.push("- Z.ai glm-5.4 low only when Toronto off-peak AND Z.ai 5h>30% AND weekly>15%.\n")
+    text.push("- od (Primary swarm / ds-1214): ${OPENDESIGN_ECO}; local 7d spend $$")
+    text.push(std.text.fmt_f64_fixed_ties_even(state.opendesign.spend_7d_usd, 2u64))
+    text.push("/$$")
+    text.push(std.text.fmt_f64_fixed_ties_even(state.opendesign.pool_7d_usd, 0u64))
+    text.push(" is a manual check estimate, not a server percentage.\n")
+    text.push("- When oc is throttled or below 20% 30d remaining, route Primary swarm / ds-1214 to ${OPENDESIGN_ECO}.\n")
+
+    if !state.free_flash.enabled {
+        let reason: str = match state.free_flash.reason {
+            .Some(value) => value.clone()
+            .None => "unavailable"
+        }
+        text.push("- Free ds-1214 guard disabled: ${reason}.\n")
+    }
+    match state.free_flash.limits.clone() {
+        .Some(limits) => {
+            let detail: str = free_flash_limits_summary(.Some(limits.clone())) ?? ""
+            if detail.len == 0u64 { detail = "limits unknown" }
+            if limits.promo.len > 0u64 {
+                detail.push("; ")
+                detail.push(limits.promo.clone())
+            }
+            text.push("- Free Flash 1214 limits: ${detail}.\n")
+        }
+        .None => {}
+    }
+
+    text.push("- MiniMax rolling 24h >$$0.50/day Go or >$$2.00/day Go Plus or 5h<25%% -> use ocf (free Flash) -> ocd (paid DeepSeek Flash). Cycle burn is informational only.\n")
+    text.push("- Never use opencode-go/gemini-4-argon for resumes; use ${FREE_VISION}.\n")
+    text.push("- Claude Opus -p only before 15:00 Toronto; skip Opus 14:30-20:00 and save it for the 20:30 Firstmate kickoff.\n")
+
+    if state.opendesign.recommended {
+        let reason: str = match state.opendesign.reason {
+            .Some(value) => value.clone()
+            .None => ""
+        }
+        let why: str = if reason.len == 0u64 { "pressure" } else { reason }
+        text.push("- oc ${why}: recommend ${OPENDESIGN_ECO} for Primary swarm / ds-1214.\n")
+    }
+    if state.opencode_go.daily_burn_pct is .Some(burn) {
+        if burn > 3.3 {
+            let monthly = state.opencode_go.monthly_remaining_pct ?? 0.0
+            let sustainable = state.opencode_go.sustainable_pct_day ?? 0.0
+            text.push("- Informational cycle pace: Go monthly ")
+            text.push(std.text.fmt_f64_fixed_ties_even(monthly, 0u64))
+            text.push("% left, burn ")
+            text.push(std.text.fmt_f64_fixed_ties_even(burn, 1u64))
+            text.push("%/day (")
+            text.push(std.text.fmt_f64_fixed_ties_even(sustainable, 2u64))
+            text.push("%/day sustainable); worst-window burn drives any Go throttle.\n")
+        }
+    }
+    for i in 0u64..state.warnings.len() {
+        let warning = state.warnings[i].text.clone()
+        if !warning.starts_with("THROTTLE ") {
+            text.push("- Warning: ${warning}\n")
+        }
+    }
+
+    text.push("<!-- ai-pace:end -->")
+    abbrev_ds(text)
+}
+
+/// One harness-specific view of the state, from Python `for_harness`. The failure
+/// text is the Python `ValueError` message.
+pub fn for_harness(state: State, harness: str) -> str fails { BurnError } {
+    let ctx = context_block(state)
+    if harness == "opencode" {
+        let effort: str = "low"
+        for i in 0u64..state.lanes.len() {
+            if state.lanes[i].provider == "zai" && state.lanes[i].status == "SURPLUS" {
+                effort = "high"
+            }
+        }
+        return opencode_json(ctx, effort)
+    }
+    if harness == "claude" {
+        let out: str = ctx
+        out.push("\n\nPlanning command: `")
+        out.push(state.roles.planning.command)
+        out.push("`\n")
+        return out
+    }
+    if harness == "codex" {
+        let model: str = if state.free_flash.enabled { FREE_FLASH } else { GO_FLASH }
+        let out: str = "# ai-pace codex adapter\nmodel = \""
+        out.push(model)
+        out.push("\"\n\n")
+        out.push(ctx)
+        out.push("\n")
+        return out
+    }
+    if harness == "firstmate" {
+        let mate = state.recommendations.firstmate
+        return firstmate_json(mate.text_model, mate.vision_model, mate.text_command)
+    }
+    if harness == "fish" {
+        let out: str = "set -gx AI_PACE_EDITOR "
+        out.push(shlex_quote(state.roles.editor.model))
+        out.push("\nset -gx AI_PACE_PLANNING ")
+        out.push(shlex_quote(state.roles.planning.command))
+        out.push("\nset -gx AI_PACE_VISION ")
+        out.push(shlex_quote(state.roles.vision.model))
+        out.push("\nset -gx AI_PACE_OVERFLOW ")
+        out.push(shlex_quote(state.roles.overflow.model))
+        out.push("\n")
+        return out
+    }
+    if harness == "generic" { return ctx }
+    fail BurnError { text: "unknown harness: ${harness}" }
+}
+
+/// `json.dumps(value, indent=2)` of the opencode adapter, `ensure_ascii=True`.
+priv fn opencode_json(ctx: str, effort: str) -> str {
+    let out: str = "{\n"
+    out.push("  \"model\": \"")
+    out.push(OPENDESIGN_ECO)
+    out.push("\",\n  \"small_model\": \"")
+    out.push(OPENDESIGN_ECO)
+    out.push("\",\n  \"provider\": {\n")
+    out.push("    \"opencode-go\": {\n      \"models\": {\n        \"deepseek-v4.1-flash\": {\n")
+    out.push("          \"options\": {\n            \"reasoningEffort\": \"low\"\n          }\n")
+    out.push("        }\n      }\n    },\n")
+    out.push("    \"zai-coding-plan\": {\n      \"models\": {\n        \"glm-5.4\": {\n")
+    out.push("          \"options\": {\n            \"reasoningEffort\": \"")
+    out.push(json_escape(effort))
+    out.push("\"\n          }\n")
+    out.push("        }\n      }\n    }\n  },\n")
+    out.push("  \"context\": \"")
+    out.push(json_escape(ctx))
+    out.push("\"\n}")
+    out
+}
+
+/// `json.dumps(value, indent=2)` of the firstmate recommendation.
+priv fn firstmate_json(text_model: str, vision_model: str, text_command: str) -> str {
+    let out: str = "{\n  \"text_model\": \""
+    out.push(json_escape(text_model))
+    out.push("\",\n  \"vision_model\": \"")
+    out.push(json_escape(vision_model))
+    out.push("\",\n  \"text_command\": \"")
+    out.push(json_escape(text_command))
+    out.push("\"\n}")
+    out
+}
+
+/// `shlex.quote` for the ASCII model and command strings Python receives.
+priv fn shlex_quote(value: str) -> str {
+    if value.len == 0u64 { return "''" }
+    let safe: bool = true
+    for c: u32 in value.chars() {
+        if !shlex_safe(c) {
+            safe = false
+            break
+        }
+    }
+    if safe { return value.clone() }
+    let out: str = "'"
+    for c: u32 in value.chars() {
+        if c == 39u32 {
+            out.push("'\"'\"'")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// Python `shlex.quote`'s safe set: ASCII alnum plus `_@%+=:,./-`.
+priv fn shlex_safe(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        || c == 95u32 || c == 64u32 || c == 37u32 || c == 43u32 || c == 61u32
+        || c == 58u32 || c == 44u32 || c == 46u32 || c == 47u32 || c == 45u32
+}
+
+/// Escapes one string body as Python's `ensure_ascii` does: quotes, the short
+/// control escapes, `\u00XX` for the rest, and surrogate pairs past U+FFFF.
+priv fn json_escape(value: str) -> str {
+    let out: str = ""
+    for c: u32 in value.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 8u32 {
+            out.push("\\b")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 12u32 {
+            out.push("\\f")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c < 32u32 {
+            out.push("\\u")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 4u64))
+        } else if c > 0xffffu32 {
+            let rest = c - 0x10000u32
+            let high = 0xd800u32 + (rest >> 10u32)
+            let low = 0xdc00u32 + (rest & 0x3ffu32)
+            out.push("\\u")
+            out.push(std.text.fmt_hex_u64(high.to_u64(), 4u64))
+            out.push("\\u")
+            out.push(std.text.fmt_hex_u64(low.to_u64(), 4u64))
+        } else if c > 127u32 {
+            out.push("\\u")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 4u64))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}

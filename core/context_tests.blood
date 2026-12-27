@@ -1,0 +1,66 @@
+/// `core/context.blood` byte parity with `src/context.rs` and the Python
+/// recordings in `tests/golden/state_cases.jsonl`.
+namespace burncore
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn c_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id {
+            let body = cases[i].get("state") ?? .Null
+            return std.json.decode<State>(body.encode())?
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden state $id", found: .Missing }
+}
+
+test "golden_context_and_harnesses_match_python" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let harnesses: [str; 6] = ["opencode", "claude", "codex", "firstmate", "fish", "generic"]
+        let calls: u64 = 0u64
+        for i in 0u64..cases.len() {
+            let case = cases[i]
+            let id = burngolden.text(case, "id")
+            let state = c_state(cases, id)?
+            std.test.assert_eq(
+                "case ${id}: context_block",
+                context_block(state),
+                burngolden.text(case, "context"),
+            )
+            let group = case.get("for_harness") ?? .Null
+            match group {
+                .Object { keys, .. } => assert keys.len() == 6u64
+                _ => std.test.fail_msg("case ${id}: for_harness is not an object"),
+            }
+            for j in 0u64..harnesses.len() {
+                let harness = harnesses[j]
+                let got = for_harness(state, harness)?
+                std.test.assert_eq(
+                    "case ${id}: for_harness[${harness}]",
+                    got,
+                    burngolden.text(group, harness),
+                )
+                calls = calls + 1u64
+            }
+        }
+        assert calls == cases.len() * 6u64
+    }
+}
+
+test "unknown_harness_returns_python_value_error" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let state = c_state(cases, burngolden.text(cases[0], "id"))?
+        let result = try for_harness(state, "bogus")
+        match result {
+            .Err(error) => std.test.assert_eq(
+                "unknown harness",
+                error.text,
+                "unknown harness: bogus",
+            )
+            .Ok(_value) => std.test.fail_msg("for_harness bogus should fail"),
+        }
+    }
+}
