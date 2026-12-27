@@ -1,0 +1,557 @@
+/// `core/rows.blood` parity with `src/render/rows.rs` and Python
+/// `executable_ai-pace`. Expected cells were recorded from Python on
+/// 2026-12-27 against the committed `tests/golden/state_cases.jsonl`.
+namespace burncore
+
+/// Every `LaneWindow` field so a case can override only what it exercises.
+priv const ROWS_BASE_WINDOW: str = r#"{"id":"window","label":"","remaining_pct":0.0,"resets_in":"\u2014","resets_in_seconds":null,"resets_at":null,"days_left":null,"sustain_pct_day":null,"sustain_abs_day":null,"unit":null,"burn_multiple":null,"pool":null,"resets_ts":null,"status":"","local_spend_usd":null,"manual_check":null,"pace_source":null,"spent":null,"projected_remaining_pct":null}"#
+
+/// A `LaneWindow` decoded from `ROWS_BASE_WINDOW` with `extras`'s members applied.
+priv fn r_win(extras: str) -> LaneWindow fails { std.json.Bad } {
+    let base = std.json.Value.parse(ROWS_BASE_WINDOW)?
+    let over = std.json.Value.parse("{$extras}")?
+    let merged = r_merge(base, over)
+    std.json.decode<LaneWindow>(std.json.encode(merged))?
+}
+
+priv fn r_merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    match over {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            match base {
+                .Object { keys: base_keys, values: base_values } => {
+                    for i in 0u64..base_keys.len() {
+                        let kept = try { over.get(base_keys[i])? } catch {
+                            NotFound { .. } => base_values[i].clone(),
+                        }
+                        out.push(base_keys[i], kept)
+                    }
+                }
+                _ => {}
+            }
+            out.finish()
+        }
+        _ => base,
+    }
+}
+
+/// An empty lane; callers set `name` and push windows.
+priv fn r_lane(provider: str, status: str, available: bool) -> Lane {
+    Lane {
+        provider: provider.clone()
+        name: "x"
+        available: available
+        windows: []
+        status: status.clone()
+        exhausted_before_reset: .None
+        local_spend: .None
+    }
+}
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn r_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id {
+            let body = cases[i].get("state") ?? .Null
+            return std.json.decode<State>(body.encode())?
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden state $id", found: .Missing }
+}
+
+priv fn r_option_f64(value: Option<f64>) -> str {
+    match value {
+        .Some(number) => std.text.fmt_f64_fixed_ties_even(number, 4u64)
+        .None => "none"
+    }
+}
+
+priv fn r_cells(values: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0u64..values.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(values[i])
+    }
+    out
+}
+
+/// One row as `row|name|provider|best|use|left|resets|pace|rate|burns|pace_burn|left_min|status|throttle`.
+priv fn r_row(row: TableRow) -> str {
+    let out: str = "row"
+    out.push("|")
+    out.push(row.name)
+    out.push("|")
+    out.push(row.provider)
+    out.push("|")
+    out.push(r_cells(row.best))
+    out.push("|")
+    out.push(r_cells(row.use_now))
+    out.push("|")
+    out.push(r_cells(row.left))
+    out.push("|")
+    out.push(r_cells(row.resets))
+    out.push("|")
+    out.push(r_cells(row.pace))
+    out.push("|")
+    out.push(r_cells(row.rate))
+    out.push("|")
+    let burns: Vec<str> = []
+    for i in 0u64..row.rate_burns.len() { burns.push(r_option_f64(row.rate_burns[i])) }
+    out.push(r_cells(burns))
+    out.push("|")
+    out.push(r_option_f64(row.pace_burn))
+    out.push("|")
+    out.push(std.text.fmt_f64_fixed_ties_even(row.left_min, 0u64))
+    out.push("|")
+    out.push(row.status)
+    if row.throttle {
+        out.push("|1")
+    } else {
+        out.push("|0")
+    }
+    out
+}
+
+priv fn r_item(item: RowItem) -> str {
+    match item {
+        .Row(row) => r_row(row)
+        .Divider(section) => "divider:${section}"
+    }
+}
+
+/// One assembled frame, one item per line.
+priv fn r_frame(assembled: AssembledRows) -> str {
+    let out: str = ""
+    for i in 0u64..assembled.all_rows.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(r_item(assembled.all_rows[i]))
+    }
+    out
+}
+
+priv fn r_find(assembled: AssembledRows, provider: str) -> Option<TableRow> {
+    for i in 0u64..assembled.all_rows.len() {
+        match assembled.all_rows[i] {
+            .Row(row) => if row.provider == provider { return .Some(row.clone()) }
+            .Divider(_section) => {}
+        }
+    }
+    .None
+}
+
+priv fn r_windows_ids(windows: Vec<LaneWindow>) -> str {
+    let ids: Vec<str> = []
+    for i in 0u64..windows.len() { ids.push(windows[i].id.clone()) }
+    std.text.join(ids, ",")
+}
+
+test "pace_text_formats_burn_bands" {
+    // Python `%.1f` (ties to even) and the `%.0f` tail at 10x and over.
+    let cases: [(Option<f64>, str); 13] = [
+        (.None, "\u{2014}"),
+        (.Some(0.0), "slow 0.0x"),
+        (.Some(0.5), "slow 0.5x"),
+        (.Some(0.75), "slow 0.8x"),
+        (.Some(0.85), "on pace 0.8x"),
+        (.Some(1.0), "on pace 1.0x"),
+        (.Some(1.25), "on pace 1.2x"),
+        (.Some(1.3), "1.3x fast"),
+        (.Some(9.99), "10.0x fast"),
+        (.Some(10.0), "10x fast"),
+        (.Some(12.5), "12x fast"),
+        (.Some(34.5), "34x fast"),
+        (.Some(35.5), "36x fast"),
+    ]
+    assert cases.len() == 13
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("pace_text case ${i}", pace_text(c.0), c.1)
+    }
+}
+
+test "pace_advice_covers_every_band" {
+    let cases: [(Option<f64>, Option<str>); 10] = [
+        (.None, .None),
+        (.Some(0.0), .Some("full headroom")),
+        (.Some(-0.5), .Some("full headroom")),
+        (.Some(0.5), .Some("push 2.0x")),
+        (.Some(0.2), .Some("push 5.0x")),
+        (.Some(0.1), .Some("push 10x")),
+        (.Some(0.04), .Some("push 25x")),
+        (.Some(0.85), .Some("hold")),
+        (.Some(1.25), .Some("hold")),
+        (.Some(1.3), .Some("ease off")),
+    ]
+    assert cases.len() == 10
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        match (pace_advice(c.0), c.1) {
+            (.None, .None) => {}
+            (.Some(got), .Some(want)) => std.test.assert_eq("pace_advice case ${i}", got, want),
+            _ => std.test.fail_msg("pace_advice case ${i}: option shape differs"),
+        }
+    }
+}
+
+test "window_pace_text_prefers_advice_below_085" {
+    let cases: [Option<f64>; 6] = [.None, .Some(0.0), .Some(0.5), .Some(1.0), .Some(1.5), .Some(12.0)]
+    let wants: [str; 6] = ["\u{2014}", "full headroom", "push 2.0x", "on pace 1.0x", "1.5x fast", "12x fast"]
+    assert cases.len() == 6
+    for i in 0u64..cases.len() {
+        let metric = r_win("")?
+        metric.burn_multiple = cases[i]
+        std.test.assert_eq("window_pace_text case ${i}", window_pace_text(metric), wants[i])
+    }
+}
+
+test "lane_daily_allowance_uses_longest_visible_window" {
+    let lane = r_lane("claude", "SURPLUS", true)
+    lane.windows.push(r_win(r#" "id":"five_hour","sustain_pct_day":6.0,"days_left":0.2 "#)?)
+    lane.windows.push(r_win(r#" "id":"seven_day","sustain_pct_day":4.0,"days_left":3.0 "#)?)
+    lane.windows.push(r_win(r#" "id":"monthly","sustain_pct_day":2.0,"days_left":10.0 "#)?)
+    lane.windows.push(r_win(r#" "id":"weekly","sustain_pct_day":9.0,"days_left":8.0,"status":"INFO" "#)?)
+    match lane_daily_allowance(lane) {
+        .Some(value) => assert value == 2.0
+        .None => std.test.fail_msg("lane_daily_allowance: expected Some(2.0)"),
+    }
+
+    let no_days = r_lane("claude", "SURPLUS", true)
+    no_days.windows.push(r_win(r#" "id":"seven_day","sustain_pct_day":4.0 "#)?)
+    no_days.windows.push(r_win(r#" "id":"five_hour","sustain_pct_day":6.0,"days_left":0.2 "#)?)
+    assert lane_daily_allowance(no_days) is .None
+
+    let longest = r_lane("codex", "SURPLUS", true)
+    longest.windows.push(r_win(r#" "id":"window:720h","sustain_pct_day":1.0,"days_left":20.0 "#)?)
+    longest.windows.push(r_win(r#" "id":"seven_day","sustain_pct_day":4.0,"days_left":5.0 "#)?)
+    match lane_daily_allowance(longest) {
+        .Some(value) => assert value == 1.0
+        .None => std.test.fail_msg("lane_daily_allowance: expected Some(1.0)"),
+    }
+}
+
+test "limiting_window_picks_worst_visible_status" {
+    let lane = r_lane("claude", "THROTTLE", true)
+    lane.windows.push(r_win(r#" "id":"five_hour","status":"SURPLUS" "#)?)
+    lane.windows.push(r_win(r#" "id":"seven_day","status":"THROTTLE" "#)?)
+    lane.windows.push(r_win(r#" "id":"monthly","status":"ON PACE" "#)?)
+    match limiting_window(lane) {
+        .Some(window) => std.test.assert_eq("limiting_window worst", window.id, "seven_day")
+        .None => std.test.fail_msg("limiting_window: expected seven_day"),
+    }
+
+    let info_only = r_lane("claude", "ON PACE", true)
+    info_only.windows.push(r_win(r#" "id":"five_hour","status":"INFO" "#)?)
+    info_only.windows.push(r_win(r#" "id":"seven_day","status":"ON PACE" "#)?)
+    match limiting_window(info_only) {
+        .Some(window) => std.test.assert_eq("limiting_window visible", window.id, "seven_day")
+        .None => std.test.fail_msg("limiting_window: expected seven_day"),
+    }
+
+    let hidden = r_lane("claude", "INFO", true)
+    hidden.windows.push(r_win(r#" "id":"five_hour","status":"INFO" "#)?)
+    match limiting_window(hidden) {
+        .Some(window) => std.test.assert_eq("limiting_window hidden", window.id, "five_hour")
+        .None => std.test.fail_msg("limiting_window: expected five_hour"),
+    }
+
+    let unknown = r_lane("claude", "ON PACE", true)
+    unknown.windows.push(r_win(r#" "id":"five_hour","status":"WEIRD" "#)?)
+    unknown.windows.push(r_win(r#" "id":"seven_day","status":"SURPLUS" "#)?)
+    match limiting_window(unknown) {
+        .Some(window) => std.test.assert_eq("limiting_window default severity", window.id, "five_hour")
+        .None => std.test.fail_msg("limiting_window: expected five_hour"),
+    }
+}
+
+test "short_model_strips_only_the_lanes_own_prefix" {
+    let cases: [(str, str, str); 9] = [
+        ("opendesign/deepseek-v4.1-flash-eco", "opendesign", "deepseek-v4.1-flash-eco"),
+        ("openai/gpt-5", "codex", "gpt-5"),
+        ("claude/opus", "claude", "opus"),
+        ("opencode-go/deepseek-v4.1-flash", "opencode-go", "deepseek-v4.1-flash"),
+        ("zai-coding-plan/glm-5.4", "zai", "glm-5.4"),
+        ("foo/bar", "claude", "foo/bar"),
+        ("opendesignx/y", "opendesign", "opendesignx/y"),
+        ("gemini-helium-low", "agy", "gemini-helium-low"),
+        ("z.ai", "opendesign", "z.ai"),
+    ]
+    assert cases.len() == 9
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("short_model case ${i}", short_model(c.0, c.1), c.2)
+    }
+}
+
+test "lane_use_now_maps_providers" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let opus = r_state(cases, "empty-cursor")?
+        let sonnet = r_state(cases, "empty-throttled")?
+        let providers: [(str, str); 7] = [
+            ("claude", "opus"),
+            ("zai", "glm-5.4"),
+            ("opencode-go", "deepseek-v4.1-flash"),
+            ("opendesign", "deepseek-v4.1-flash-eco"),
+            ("codex", "gpt-5.5-codex"),
+            ("agy", "gemini-helium-low"),
+            ("other", "\u{2014}"),
+        ]
+        for i in 0u64..providers.len() {
+            let p = providers[i]
+            std.test.assert_eq("lane_use_now ${p.0}", lane_use_now(r_lane(p.0, "", true), opus), p.1)
+        }
+        std.test.assert_eq("lane_use_now sonnet", lane_use_now(r_lane("claude", "", true), sonnet), "sonnet")
+        let no_model = r_state(cases, "empty-cursor")?
+        no_model.codex.model = .None
+        std.test.assert_eq("lane_use_now codex fallback", lane_use_now(r_lane("codex", "", true), no_model), "codex")
+    }
+}
+
+test "lane_pace_returns_deepest_visible_burn" {
+    let lane = r_lane("claude", "ON PACE", true)
+    lane.windows.push(r_win(r#" "id":"five_hour","burn_multiple":0.5 "#)?)
+    lane.windows.push(r_win(r#" "id":"seven_day","burn_multiple":1.5 "#)?)
+    lane.windows.push(r_win(r#" "id":"monthly" "#)?)
+    lane.windows.push(r_win(r#" "id":"weekly","burn_multiple":9.0,"status":"INFO" "#)?)
+    match lane_pace(lane) {
+        .Some(burn) => assert burn == 1.5
+        .None => std.test.fail_msg("lane_pace: expected Some(1.5)"),
+    }
+
+    let none = r_lane("claude", "ON PACE", true)
+    none.windows.push(r_win(r#" "id":"five_hour" "#)?)
+    assert lane_pace(none) is .None
+
+    let hidden = r_lane("agy", "INFO", true)
+    hidden.windows.push(r_win(r#" "id":"five_hour","burn_multiple":9.0,"status":"INFO" "#)?)
+    assert lane_pace(hidden) is .None
+}
+
+test "window_budget_orders_visible_windows" {
+    let plain = r_lane("claude", "ON PACE", true)
+    plain.windows.push(r_win(r#" "id":"monthly","remaining_pct":40.0 "#)?)
+    plain.windows.push(r_win(r#" "id":"five_hour","remaining_pct":20.0 "#)?)
+    plain.windows.push(r_win(r#" "id":"weekly","remaining_pct":30.0 "#)?)
+    plain.windows.push(r_win(r#" "id":"seven_day","remaining_pct":10.0,"status":"INFO" "#)?)
+    std.test.assert_eq("window_budget plain", r_windows_ids(window_budget(plain)), "five_hour,weekly,monthly")
+
+    let throttled = r_lane("claude", "THROTTLE", true)
+    throttled.windows.push(r_win(r#" "id":"weekly","remaining_pct":10.0,"burn_multiple":0.5 "#)?)
+    throttled.windows.push(r_win(r#" "id":"five_hour","remaining_pct":20.0,"burn_multiple":1.5 "#)?)
+    throttled.windows.push(r_win(r#" "id":"monthly","remaining_pct":60.0 "#)?)
+    std.test.assert_eq("window_budget throttled", r_windows_ids(window_budget(throttled)), "five_hour,weekly,monthly")
+
+    let empty = r_lane("claude", "ON PACE", true)
+    assert r_windows_ids(window_budget(empty)) == ""
+
+    let info_only = r_lane("claude", "INFO", true)
+    info_only.windows.push(r_win(r#" "id":"five_hour","status":"INFO" "#)?)
+    assert r_windows_ids(window_budget(info_only)) == ""
+}
+
+test "allowance_text_matches_python_percent_forms" {
+    let cases: [(f64, str); 5] = [
+        (0.9, "0.9%/d \u{b7} 0.04%/h"),
+        (22.0, "22.0%/d \u{b7} 0.92%/h"),
+        (2.4, "2.4%/d \u{b7} 0.10%/h"),
+        (0.05, "0.1%/d \u{b7} 0.002%/h"),
+        (0.0, "0.0%/d \u{b7} 0.000%/h"),
+    ]
+    assert cases.len() == 5
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("allowance_text case ${i}", allowance_text(c.0), c.1)
+    }
+}
+
+test "status_text_maps_every_status" {
+    let cases: [(str, str); 13] = [
+        ("USE NOW (EXPIRING)", "Use now"),
+        ("SURPLUS", "Surplus"),
+        ("ON PACE", "On pace"),
+        ("THROTTLE", "Throttle"),
+        ("INFO", "Info"),
+        ("NO DATA", "No data"),
+        ("UNKNOWN", "Unknown"),
+        ("FREE", "Use first"),
+        ("EXHAUSTED", "Exhausted"),
+        ("DISABLED", "Disabled"),
+        ("BUFFER", "Buffer"),
+        ("FULL", "Full"),
+        ("WEIRD", "WEIRD"),
+    ]
+    assert cases.len() == 13
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("status_text ${c.0}", status_text(c.0), c.1)
+    }
+}
+
+test "span_of_reports_low_and_high" {
+    let empty: Vec<f64> = []
+    let (low, high) = span_of(empty)
+    assert low is .None
+    assert high is .None
+
+    let single: Vec<f64> = []
+    single.push(3.0)
+    let (low, high) = span_of(single)
+    assert low == .Some(3.0)
+    assert high == .Some(3.0)
+
+    let mixed: Vec<f64> = []
+    mixed.push(3.0)
+    mixed.push(-2.0)
+    mixed.push(5.0)
+    let (low, high) = span_of(mixed)
+    assert low == .Some(-2.0)
+    assert high == .Some(5.0)
+
+    let flat: Vec<f64> = []
+    flat.push(2.0)
+    flat.push(2.0)
+    let (low, high) = span_of(flat)
+    assert low == .Some(2.0)
+    assert high == .Some(2.0)
+}
+
+test "assemble_rows_matches_every_golden_state" {
+    provide { std.sys.Host } {
+        let expected: [(str, str); 28] = [
+            ("empty-cursor", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 80%|25d 5h|on pace 1.0x|3.2%/d|1.0000|1.0000|80|ON PACE|0"),
+            ("empty-throttled", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|sonnet|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1"),
+            ("empty-benchmark", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("empty-benchmark-100", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("rolling-cursor", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 80%|69d 18h|on pace 1.0x|1.1%/d|1.0000|1.0000|80|ON PACE|0"),
+            ("rolling-throttled", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|opus|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1"),
+            ("rolling-benchmark", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("rolling-benchmark-100", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("opendesign-cursor", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|285d 8h|push 2925x|14.3%/d|0.0003|0.0003|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 80%|307d 17h|on pace 1.0x|0.3%/d|1.0000|1.0000|80|ON PACE|0"),
+            ("opendesign-throttled", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|47d 9h|push 2925x|14.3%/d|0.0003|0.0003|100|SURPLUS|0\nrow|claude|claude|Planning|opus|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1"),
+            ("opendesign-benchmark", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|2d 20h|push 2925x|14.3%/d|0.0003|0.0003|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("opendesign-benchmark-100", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|2d 11h|push 2925x|14.3%/d|0.0003|0.0003|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("kimi-cursor", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 80%|28d 8h|on pace 1.0x|2.8%/d|1.0000|1.0000|80|ON PACE|0"),
+            ("kimi-throttled", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|opus|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1"),
+            ("kimi-benchmark", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("kimi-benchmark-100", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("free-limit-cursor", "row|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Editor / overflow|deepseek-v4.1-flash|30d 80%|24d 20h|on pace 1.0x|3.2%/d|1.0000|1.0000|80|ON PACE|0\ndivider:exhausted\nrow|oc-free|opencode-free|free|\u{2014}|24h 0%|11h 30m|3k/3k|\u{2014}|none|none|0|EXHAUSTED|0"),
+            ("free-limit-throttled", "row|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|opus|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Editor / overflow|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1\ndivider:exhausted\nrow|oc-free|opencode-free|free|\u{2014}|24h 0%|3d 23h|3k/3k|\u{2014}|none|none|0|EXHAUSTED|0"),
+            ("free-limit-benchmark", "row|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Editor / overflow|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0\ndivider:exhausted\nrow|oc-free|opencode-free|free|\u{2014}|24h 0%|283d 8h|3k/3k|\u{2014}|none|none|0|EXHAUSTED|0"),
+            ("free-limit-benchmark-100", "row|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Editor / overflow|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0\ndivider:exhausted\nrow|oc-free|opencode-free|free|\u{2014}|24h 0%|45d 9h|3k/3k|\u{2014}|none|none|0|EXHAUSTED|0"),
+            ("malformed-cursor", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 80%|25d 5h|on pace 1.0x|3.2%/d|1.0000|1.0000|80|ON PACE|0"),
+            ("malformed-throttled", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|sonnet|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1"),
+            ("malformed-benchmark", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("malformed-benchmark-100", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("claude-cursor", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 80%|69d 18h|on pace 1.0x|1.1%/d|1.0000|1.0000|80|ON PACE|0"),
+            ("claude-throttled", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|opus|5h 100%,7d 70%|2h 24m,3d 0h|full headroom,push 2.0x|41.7%/h,23.3%/d|0.0000,0.5000|0.5000|70|USE NOW (EXPIRING)|0\ndivider:throttled\nrow|codex|codex|Backup|gpt-5.5-codex|720h 80%|27d 0h|1.5x fast|3.0%/d|1.5000|1.5000|80|THROTTLE|1\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 50%|20d 0h|2.0x fast|2.5%/d|2.0000|2.0000|50|THROTTLE|1\nrow|z.ai|zai|Vision|glm-5.4|7d 50%|6d 0h|3.5x fast|8.3%/d|3.5000|3.5000|50|THROTTLE|1"),
+            ("claude-benchmark", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+            ("claude-benchmark-100", "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|5h 100%,7d 100%,30d 100%|5h 0m,7d 0h,29d 0h|on pace 1.0x,on pace 1.0x,on pace 1.0x|20.0%/h,14.3%/d,3.4%/d|1.0000,1.0000,1.0000|1.0000|100|ON PACE|0"),
+        ]
+        assert expected.len() == 28u64
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let checked: u64 = 0u64
+        for i in 0u64..expected.len() {
+            let pair = expected[i]
+            let state = r_state(cases, pair.0)?
+            let got = r_frame(assemble_rows(state, false))
+            std.test.assert_eq("assemble ${pair.0}", got, pair.1)
+            checked = checked + 1u64
+        }
+        assert checked == 28u64
+    }
+}
+
+test "assemble_rows_orders_lanes_and_sections" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = r_state(cases, "empty-cursor")?
+        let lanes: Vec<Lane> = []
+
+        let claude = r_lane("claude", "SURPLUS", true)
+        claude.name = "claude"
+        claude.windows.push(r_win(r#" "id":"five_hour","label":"5h","remaining_pct":60.0,"burn_multiple":0.5,"sustain_pct_day":5.0,"days_left":0.2,"status":"SURPLUS" "#)?)
+        claude.windows.push(r_win(r#" "id":"seven_day","label":"7d","remaining_pct":70.0,"burn_multiple":0.5,"sustain_pct_day":3.0,"days_left":3.0,"status":"SURPLUS" "#)?)
+        lanes.push(claude)
+
+        let go = r_lane("opencode-go", "ON PACE", true)
+        go.name = "oc"
+        go.windows.push(r_win(r#" "id":"monthly","label":"30d","remaining_pct":40.0,"burn_multiple":1.5,"sustain_pct_day":2.0,"days_left":10.0,"status":"ON PACE" "#)?)
+        lanes.push(go)
+
+        let zai = r_lane("zai", "THROTTLE", true)
+        zai.name = "z.ai"
+        zai.windows.push(r_win(r#" "id":"weekly","label":"7d","remaining_pct":20.0,"burn_multiple":3.5,"sustain_pct_day":1.0,"days_left":5.0,"status":"THROTTLE" "#)?)
+        lanes.push(zai)
+
+        let od = r_lane("opendesign", "SURPLUS", true)
+        od.name = "od"
+        od.windows.push(r_win(r#" "id":"rolling_7d","label":"7d","remaining_pct":100.0,"burn_multiple":0.0,"sustain_pct_day":14.3,"days_left":7.0,"status":"SURPLUS" "#)?)
+        lanes.push(od)
+
+        let codex = r_lane("codex", "THROTTLE", false)
+        codex.name = "codex"
+        codex.windows.push(r_win(r#" "id":"five_hour","label":"5h","remaining_pct":10.0,"burn_multiple":2.0,"sustain_pct_day":1.0,"status":"THROTTLE" "#)?)
+        lanes.push(codex)
+
+        let agy = r_lane("agy", "ON PACE", true)
+        agy.name = "agy"
+        agy.windows.push(r_win(r#" "id":"five_hour","label":"5h","remaining_pct":50.0,"burn_multiple":1.0,"status":"INFO" "#)?)
+        lanes.push(agy)
+
+        state.lanes = lanes
+        let want: str = "row|oc-free|opencode-free|free|ds-1214-free|24h open|\u{2014}|0 tok/24h|\u{2014}|none|none|100|FREE|0\nrow|od|opendesign|swarm|deepseek-v4.1-flash-eco|7d 100%|\u{2014}|full headroom|14.3%/d|0.0000|0.0000|100|SURPLUS|0\nrow|claude|claude|Planning|opus|5h 60%,7d 70%|\u{2014},\u{2014}|push 2.0x,push 2.0x|0.21%/h,3.0%/d|0.5000,0.5000|0.5000|60|SURPLUS|0\nrow|oc|opencode-go|Paid fallback|deepseek-v4.1-flash|30d 40%|\u{2014}|1.5x fast|2.0%/d|1.5000|1.5000|40|ON PACE|0\ndivider:throttled\nrow|z.ai|zai|Vision|glm-5.4|7d 20%|\u{2014}|3.5x fast|1.0%/d|3.5000|3.5000|20|THROTTLE|1"
+        let got = r_frame(assemble_rows(state, false))
+        std.test.assert_eq("assemble synthetic order", got, want)
+    }
+}
+
+test "assemble_rows_debug_appends_model_spend" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = r_state(cases, "empty-cursor")?
+        let lanes: Vec<Lane> = []
+        let go = r_lane("opencode-go", "ON PACE", true)
+        go.name = "oc"
+        go.windows.push(r_win(r#" "id":"monthly","label":"30d","remaining_pct":50.0,"burn_multiple":1.0,"sustain_pct_day":2.0,"days_left":10.0,"status":"ON PACE" "#)?)
+        lanes.push(go)
+        state.lanes = lanes
+        state.opencode_go.daily_burn_pct = .Some(5.0)
+
+        match r_find(assemble_rows(state, true), "opencode-go") {
+            .Some(row) => std.test.assert_eq("debug pace", std.text.join(row.pace, ","), "on pace 1.0x,rolling 24h model spend"),
+            .None => std.test.fail_msg("debug: no opencode-go row"),
+        }
+        match r_find(assemble_rows(state, false), "opencode-go") {
+            .Some(row) => std.test.assert_eq("plain pace", std.text.join(row.pace, ","), "on pace 1.0x"),
+            .None => std.test.fail_msg("plain: no opencode-go row"),
+        }
+        state.opencode_go.daily_burn_pct = .Some(3.3)
+        match r_find(assemble_rows(state, true), "opencode-go") {
+            .Some(row) => std.test.assert_eq("debug at threshold", std.text.join(row.pace, ","), "on pace 1.0x"),
+            .None => std.test.fail_msg("threshold: no opencode-go row"),
+        }
+    }
+}
+
+test "detail_lines_match_golden_states" {
+    provide { std.sys.Host } {
+        let expected: [(str, str); 4] = [
+            ("empty-cursor", "  oc-free pool: open (0 tok/24h, 0 limit hits/24h); 24h track: unknown (no limit history yet)\n  oc-free 24h track: unknown (no limit history yet)\n  Free Flash 1214: 200k ctx / 8.192k out; no published rate cap; limited-time promo; daily free quota resets when the service retry window ends; no published rate cap\n  oc (ON PACE)\n    30d      80%  in 25d 5h $$3.17/day                    on pace 1.0x           2027-01-09T19:00:00-05:00\n  od (SURPLUS)\n    role: Primary swarm / ds-1214 \u{b7} model opendesign/deepseek-v4.1-flash-eco\n    plan: US$$290/mo Coding Plan \u{b7} US$$74/7d Eco pool \u{b7} no 5h rolling cap \u{b7} 20 concurrent\n    top credits: US$$20/mo window-free separate wallet\n    cost: US$$16 mo1 (CA$$23.99 billed) / US$$20 reg (CA$$29.99 billed)\n    local 7d opendesign/* spend: $$0.00/$$74 (manual check; local estimate, not server %)"),
+            ("rolling-throttled", "  oc-free pool: open (0 tok/24h, 0 limit hits/24h); 24h track: unknown (no limit history yet)\n  oc-free 24h track: unknown (no limit history yet)\n  Free Flash 1214: 200k ctx / 8.192k out; no published rate cap; limited-time promo; daily free quota resets when the service retry window ends; no published rate cap\n  claude (USE NOW (EXPIRING))\n    5h      100%  in 2h 24m -                            slow 0.0x              2026-12-15T16:24:00-05:00\n    7d       70%  in 3d 0h  23.3%/day                    slow 0.5x              2026-12-18T14:00:00-05:00\n  z.ai (THROTTLE)\n    7d       50%  in 6d 0h  833 cr/day                   3.5x fast              2026-12-21T14:00:00-05:00\n  oc (THROTTLE)\n    30d      50%  in 20d 0h $$2.50/day                    2.0x fast              2027-01-04T14:00:00-05:00\n  od (SURPLUS)\n    role: Primary swarm / ds-1214 \u{b7} model opendesign/deepseek-v4.1-flash-eco\n    plan: US$$290/mo Coding Plan \u{b7} US$$74/7d Eco pool \u{b7} no 5h rolling cap \u{b7} 20 concurrent\n    top credits: US$$20/mo window-free separate wallet\n    cost: US$$16 mo1 (CA$$23.99 billed) / US$$20 reg (CA$$29.99 billed)\n    local 7d opendesign/* spend: $$0.00/$$74 (manual check; local estimate, not server %)\n  codex (THROTTLE)\n    720h     80%  in 27d 0h 3.0%/day                     1.5x fast              2027-01-11T14:00:00-05:00"),
+            ("free-limit-cursor", "  oc-free pool: buffer reached, using paid Go (3k tok/24h, 2 limit hits/24h); 24h track: buffer reached; last hit 2026-12-15T18:30:00+00:00\n  oc-free 24h track: buffer reached (3k / 3k tok 24h used; 30m buffer 0 tok / 0 steps)\n  Free Flash 1214: 200k ctx / 8.192k out; no published rate cap; limited-time promo; daily free quota resets when the service retry window ends; no published rate cap\n  oc (ON PACE)\n    30d      80%  in 24d 20h $$3.22/day                    on pace 1.0x           2027-01-09T19:00:00-05:00\n  od (SURPLUS)\n    role: Primary swarm / ds-1214 \u{b7} model opendesign/deepseek-v4.1-flash-eco\n    plan: US$$290/mo Coding Plan \u{b7} US$$74/7d Eco pool \u{b7} no 5h rolling cap \u{b7} 20 concurrent\n    top credits: US$$20/mo window-free separate wallet\n    cost: US$$16 mo1 (CA$$23.99 billed) / US$$20 reg (CA$$29.99 billed)\n    local 7d opendesign/* spend: $$0.00/$$74 (manual check; local estimate, not server %)"),
+            ("kimi-benchmark", "  oc-free pool: open (0 tok/24h, 0 limit hits/24h); 24h track: unknown (no limit history yet)\n  oc-free 24h track: unknown (no limit history yet)\n  Free Flash 1214: 200k ctx / 8.192k out; no published rate cap; limited-time promo; daily free quota resets when the service retry window ends; no published rate cap\n  oc (ON PACE)\n    5h      100%  in 5h 0m  -                            on pace 1.0x           2026-11-01T05:30:00-05:00\n    7d      100%  in 7d 0h  $$7.14/day                    on pace 1.0x           2026-11-08T00:30:00-05:00\n    30d     100%  in 29d 0h $$3.45/day                    on pace 1.0x           2026-11-30T00:30:00-05:00\n  od (SURPLUS)\n    role: Primary swarm / ds-1214 \u{b7} model opendesign/deepseek-v4.1-flash-eco\n    plan: US$$290/mo Coding Plan \u{b7} US$$74/7d Eco pool \u{b7} no 5h rolling cap \u{b7} 20 concurrent\n    top credits: US$$20/mo window-free separate wallet\n    cost: US$$16 mo1 (CA$$23.99 billed) / US$$20 reg (CA$$29.99 billed)\n    local 7d opendesign/* spend: $$0.00/$$74 (manual check; local estimate, not server %)"),
+        ]
+        assert expected.len() == 4u64
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let checked: u64 = 0u64
+        for i in 0u64..expected.len() {
+            let pair = expected[i]
+            let state = r_state(cases, pair.0)?
+            let got = std.text.join(detail_lines(state), "\n")
+            std.test.assert_eq("details ${pair.0}", got, pair.1)
+            checked = checked + 1u64
+        }
+        assert checked == 4u64
+    }
+}

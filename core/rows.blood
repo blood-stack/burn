@@ -1,29 +1,326 @@
 /// Table rows: which lanes to show, in which order, with which words.
+///
+/// Ports `src/render/rows.rs`; the formatters Rust keeps here and in
+/// `mobile/cards.rs` are called from `pace` and `text` instead of copied.
 namespace burncore
 
-pub fn lane_daily_allowance(lane: Lane) -> Option<f64> { unported() }
+/// Python `SESSION_IDS`: windows measured in hours, ranked by `%/h`.
+priv const SESSION_IDS: [str; 5] = ["five_hour", "rolling", "gemini_5h", "claude_gpt_5h", "gemini_argon_5h"]
 
-pub fn pace_text(burn: Option<f64>) -> str { unported() }
+/// Python `WINDOW_DAYS`: window length in days for `%/day` allowances.
+priv const WINDOW_DAY_IDS: [(str, f64); 7] = [
+    ("seven_day", 7.0),
+    ("weekly", 7.0),
+    ("monthly", 30.0),
+    ("window:720h", 30.0),
+    ("gemini_weekly", 7.0),
+    ("claude_gpt_weekly", 7.0),
+    ("gemini_argon_weekly", 7.0),
+]
 
-pub fn pace_advice(burn: Option<f64>) -> Option<str> { unported() }
+/// Python `SEVERITY`, defaulting to `2` for an unknown status.
+priv const SEVERITY: [(str, u8); 4] = [
+    ("USE NOW (EXPIRING)", 0u8),
+    ("SURPLUS", 1u8),
+    ("ON PACE", 2u8),
+    ("THROTTLE", 3u8),
+]
 
-pub fn window_pace_text(metric: LaneWindow) -> str { unported() }
+priv const STATUS_TEXT: [(str, str); 12] = [
+    ("USE NOW (EXPIRING)", "Use now"),
+    ("SURPLUS", "Surplus"),
+    ("ON PACE", "On pace"),
+    ("THROTTLE", "Throttle"),
+    ("INFO", "Info"),
+    ("NO DATA", "No data"),
+    ("UNKNOWN", "Unknown"),
+    ("FREE", "Use first"),
+    ("EXHAUSTED", "Exhausted"),
+    ("DISABLED", "Disabled"),
+    ("BUFFER", "Buffer"),
+    ("FULL", "Full"),
+]
 
-pub fn limiting_window(lane: Lane) -> Option<LaneWindow> { unported() }
+priv const BEST_FOR: [(str, str); 6] = [
+    ("claude", "Planning"),
+    ("zai", "Vision"),
+    ("opencode-go", "Editor / overflow"),
+    ("opendesign", "swarm"),
+    ("codex", "Backup"),
+    ("agy", "Helium"),
+]
 
-pub fn short_model(model: str, provider: str) -> str { unported() }
+priv const THROTTLE_ORDER: [(str, u64); 4] = [
+    ("opencode-go", 0u64),
+    ("codex", 1u64),
+    ("zai", 2u64),
+    ("opendesign", 3u64),
+]
 
-pub fn lane_use_now(lane: Lane, state: State) -> str { unported() }
+priv const LANE_MODEL_PREFIX: [(str, str); 5] = [
+    ("claude", "claude"),
+    ("zai", "zai-coding-plan"),
+    ("opencode-go", "opencode-go"),
+    ("opendesign", "opendesign"),
+    ("codex", "openai"),
+]
 
-pub fn lane_pace(lane: Lane) -> Option<f64> { unported() }
+/// Python `is_session_id`: a window whose sustained pace is measured in hours.
+priv fn row_is_session(id: str) -> bool {
+    if id == "five_hour" { return true }
+    if id == "rolling" { return true }
+    if id == "gemini_5h" { return true }
+    if id == "claude_gpt_5h" { return true }
+    id == "gemini_argon_5h"
+}
 
-pub fn window_budget(lane: Lane) -> Vec<LaneWindow> { unported() }
+/// Python `WINDOW_DAYS` lookup.
+priv fn row_window_days(id: str) -> Option<f64> {
+    for (name, days) in WINDOW_DAY_IDS {
+        if id == name { return .Some(days) }
+    }
+    .None
+}
 
-pub fn allowance_text(daily_pct: f64) -> str { unported() }
+/// Python `SEVERITY.get(status, 2)`.
+priv fn severity_of(status: str) -> u8 {
+    for (name, value) in SEVERITY {
+        if status == name { return value }
+    }
+    2u8
+}
 
-pub fn status_text(status: str) -> str { unported() }
+/// Python `allowance_window`: the lane's longest window.
+priv fn allowance_window(metrics: Vec<LaneWindow>) -> Option<LaneWindow> {
+    let best: Option<LaneWindow> = .None
+    let best_days: f64 = 0.0
+    for metric in metrics {
+        let days = match row_window_days(metric.id) {
+            .Some(value) => value
+            .None => continue,
+        }
+        if metric.days_left.is_none() || metric.sustain_pct_day.is_none() { continue }
+        if best is .None || days > best_days {
+            best = .Some(metric.clone())
+            best_days = days
+        }
+    }
+    best
+}
 
-pub fn span_of(values: [f64]) -> (Option<f64>, Option<f64>) { unported() }
+/// Python `lane_daily_allowance`: remaining `%/day` for the longest window.
+pub fn lane_daily_allowance(lane: Lane) -> Option<f64> {
+    match allowance_window(visible_windows(lane)) {
+        .Some(window) => window.sustain_pct_day
+        .None => .None
+    }
+}
+
+/// Python `pace_text`: `slow 0.4x`, `on pace 1.1x`, `2.5x fast`.
+pub fn pace_text(burn: Option<f64>) -> str {
+    match burn {
+        .None => EM_DASH.clone()
+        .Some(value) => {
+            if value < 0.85 { return "slow ${std.text.fmt_f64_fixed_ties_even(value, 1u64)}x" }
+            if value <= 1.25 { return "on pace ${std.text.fmt_f64_fixed_ties_even(value, 1u64)}x" }
+            if value < 10.0 { return "${std.text.fmt_f64_fixed_ties_even(value, 1u64)}x fast" }
+            "${std.text.fmt_f64_fixed_ties_even(value, 0u64)}x fast"
+        }
+    }
+}
+
+/// Python `pace_advice`: `full headroom`, `push 3.9x`, `hold`, `ease off`.
+pub fn pace_advice(burn: Option<f64>) -> Option<str> {
+    let value = match burn {
+        .Some(v) => v
+        .None => return .None,
+    }
+    if value < 0.85 {
+        if value <= 0.0 { return .Some("full headroom") }
+        let room = 1.0 / value
+        let room_text: str = if room < 10.0 {
+            std.text.fmt_f64_fixed_ties_even(room, 1u64)
+        } else {
+            std.text.fmt_f64_fixed_ties_even(room, 0u64)
+        }
+        return .Some("push ${room_text}x")
+    }
+    if value <= 1.25 { return .Some("hold") }
+    .Some("ease off")
+}
+
+/// Python `window_pace_text`: the per-window push rate.
+pub fn window_pace_text(metric: LaneWindow) -> str {
+    let burn = metric.burn_multiple
+    if burn is .Some(value) {
+        if value < 0.85 {
+            let advice = pace_advice(.Some(value)) ?? pace_text(.Some(value))
+            return advice
+        }
+    }
+    pace_text(burn)
+}
+
+/// The windows a lane shows, without the `INFO` ones Python hides.
+priv fn visible_windows(lane: Lane) -> Vec<LaneWindow> {
+    let out: Vec<LaneWindow> = []
+    for i in 0u64..lane.windows.len() {
+        if lane.windows[i].status != "INFO" { out.push(lane.windows[i].clone()) }
+    }
+    out
+}
+
+/// The windows of `windows` with the worst status; ties keep the first.
+priv fn worst_window(windows: Vec<LaneWindow>) -> Option<LaneWindow> {
+    let best: Option<LaneWindow> = .None
+    let best_score: u64 = 0u64
+    for window in windows {
+        let score = severity_of(window.status).to_u64()
+        if best is .None || score > best_score {
+            best = .Some(window.clone())
+            best_score = score
+        }
+    }
+    best
+}
+
+/// Python `limiting_window`: the visible window with the worst status.
+pub fn limiting_window(lane: Lane) -> Option<LaneWindow> {
+    let visible = visible_windows(lane)
+    if !visible.is_empty() { return worst_window(visible) }
+    worst_window(lane.windows)
+}
+
+/// Python `short_model`: drop the provider prefix when it is the lane's own.
+pub fn short_model(model: str, provider: str) -> str {
+    for (name, prefix) in LANE_MODEL_PREFIX {
+        if provider == name {
+            if model.starts_with("${prefix}/") {
+                return model[prefix.len + 1u64..model.len].clone()
+            }
+            break
+        }
+    }
+    model.clone()
+}
+
+/// Python `lane_use_now`: the harness command that lane prefers right now.
+pub fn lane_use_now(lane: Lane, state: State) -> str {
+    let model: str = if lane.provider == "claude" {
+        if state.roles.planning.command.contains("opus") { "claude/opus" } else { "claude/sonnet" }
+    } else if lane.provider == "zai" {
+        ZAI.clone()
+    } else if lane.provider == "opencode-go" {
+        GO_FLASH.clone()
+    } else if lane.provider == "opendesign" {
+        OPENDESIGN_ECO.clone()
+    } else if lane.provider == "codex" {
+        match state.codex.model {
+            .Some(name) => if name.is_empty() { "codex" } else { name.clone() }
+            .None => "codex"
+        }
+    } else if lane.provider == "agy" {
+        "gemini-helium-low"
+    } else {
+        return EM_DASH.clone()
+    }
+    short_model(model, lane.provider)
+}
+
+/// Python `lane_pace`: the deepest burn across the lane's visible windows.
+pub fn lane_pace(lane: Lane) -> Option<f64> {
+    let best: Option<f64> = .None
+    for i in 0u64..lane.windows.len() {
+        if lane.windows[i].status == "INFO" { continue }
+        match lane.windows[i].burn_multiple {
+            .Some(burn) => {
+                let deeper = match best {
+                    .Some(value) => burn > value
+                    .None => true,
+                }
+                if deeper { best = .Some(burn) }
+            }
+            .None => {}
+        }
+    }
+    best
+}
+
+/// The throttle sort key of a window: deepest burn last.
+priv fn budget_key_throttled(window: LaneWindow) -> (bool, f64, bool, f64) {
+    let burn = window.burn_multiple ?? 0.0
+    (window.burn_multiple.is_none(), 0.0 - burn, !row_is_session(window.id), window.remaining_pct)
+}
+
+/// The normal sort key of a window: session windows first, then by remaining.
+priv fn budget_key_plain(window: LaneWindow) -> (bool, f64) {
+    (!row_is_session(window.id), window.remaining_pct)
+}
+
+priv fn cmp_throttled(left: LaneWindow, right: LaneWindow) -> std.Ordering {
+    let a = budget_key_throttled(left)
+    let b = budget_key_throttled(right)
+    if a < b { return std.Ordering.Less }
+    if a > b { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn cmp_plain(left: LaneWindow, right: LaneWindow) -> std.Ordering {
+    let a = budget_key_plain(left)
+    let b = budget_key_plain(right)
+    if a < b { return std.Ordering.Less }
+    if a > b { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// Python `window_budget`: the limit windows a row prints, ordered for reading.
+pub fn window_budget(lane: Lane) -> Vec<LaneWindow> {
+    let wins = visible_windows(lane)
+    if wins.is_empty() { return wins }
+    if lane.status == "THROTTLE" {
+        wins.sort_by(|a: LaneWindow, b: LaneWindow| -> std.Ordering { cmp_throttled(a, b) })
+    } else {
+        wins.sort_by(|a: LaneWindow, b: LaneWindow| -> std.Ordering { cmp_plain(a, b) })
+    }
+    wins
+}
+
+/// Python `hour_cell`: per-hour rate of a session window.
+priv fn hour_cell(metric: LaneWindow) -> str {
+    match metric.sustain_pct_day {
+        .Some(sustain) => "${pct_per_hour(sustain)}%/h"
+        .None => EM_DASH.clone()
+    }
+}
+
+/// Python `day_cell`: per-day rate of a long window.
+priv fn day_cell(metric: LaneWindow) -> str {
+    match metric.sustain_pct_day {
+        .Some(sustain) => "${std.text.fmt_f64_fixed_ties_even(sustain, 1u64)}%/d"
+        .None => EM_DASH.clone()
+    }
+}
+
+/// Python `rate_cells`: one `Burn` cell and burn value per window.
+priv fn rate_cells(metrics: Vec<LaneWindow>) -> (Vec<str>, Vec<Option<f64>>) {
+    let rates: Vec<str> = []
+    let burns: Vec<Option<f64>> = []
+    for i in 0u64..metrics.len() {
+        let metric = metrics[i].clone()
+        if metric.sustain_pct_day.is_none() {
+            rates.push("")
+            burns.push(.None)
+            continue
+        }
+        if row_is_session(metric.id) {
+            rates.push(hour_cell(metric))
+        } else {
+            rates.push(day_cell(metric))
+        }
+        burns.push(metric.burn_multiple)
+    }
+    (rates, burns)
+}
 
 pub struct TableRow {
     name: str,
@@ -45,6 +342,274 @@ pub enum RowItem { Row(TableRow), Divider(str) }
 
 pub struct AssembledRows { all_rows: Vec<RowItem>, pool: FreePool }
 
-pub fn assemble_rows(state: State, debug: bool) -> AssembledRows { unported() }
+/// Python `BEST_FOR.get(provider, fallback)`.
+priv fn best_for(provider: str, fallback: str) -> str {
+    for (name, text) in BEST_FOR {
+        if provider == name { return text.clone() }
+    }
+    fallback.clone()
+}
 
-pub fn detail_lines(state: State) -> Vec<str> { unported() }
+/// Builds one row from the caller's already formatted cells, as Python's
+/// `dict(...)` call does.
+priv fn row_of(lane: Lane, move best: Vec<str>, move use_now: Vec<str>, move left: Vec<str>, move resets: Vec<str>, move pace: Vec<str>, move rate: Vec<str>, move rate_burns: Vec<Option<f64>>, pace_burn: Option<f64>, left_min: f64) -> TableRow {
+    TableRow {
+        name: lane.name.clone()
+        provider: lane.provider.clone()
+        best: best
+        use_now: use_now
+        left: left
+        resets: resets
+        pace: pace
+        rate: rate
+        rate_burns: rate_burns
+        pace_burn: pace_burn
+        left_min: left_min
+        status: lane.status.clone()
+        throttle: lane.status == "THROTTLE"
+    }
+}
+
+/// Python `push_key`: headroom first, then the lane's fixed throttle order.
+priv fn push_key(row: TableRow) -> (bool, f64, u64) {
+    let order: u64 = THROTTLE_ORDER.len()
+    for (name, index) in THROTTLE_ORDER {
+        if row.provider == name {
+            order = index
+            break
+        }
+    }
+    (row.pace_burn.is_none(), row.pace_burn ?? 0.0, order)
+}
+
+priv fn cmp_push(left: TableRow, right: TableRow) -> std.Ordering {
+    let a = push_key(left)
+    let b = push_key(right)
+    if a < b { return std.Ordering.Less }
+    if a > b { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// Python `assemble_rows`: ordered rows shared by both renderers.
+pub fn assemble_rows(state: State, debug: bool) -> AssembledRows {
+    let go = state.opencode_go.clone()
+    let rows: Vec<TableRow> = []
+
+    for i in 0u64..state.lanes.len() {
+        let lane = state.lanes[i].clone()
+        if !lane.available { continue }
+        if lane.provider == "opendesign" {
+            if lane.windows.len() == 0u64 { continue }
+            let window = lane.windows[0].clone()
+            let burn = window.burn_multiple
+            let best_lines: Vec<str> = []
+            best_lines.push(best_for("opendesign", "swarm"))
+            let use_lines: Vec<str> = []
+            use_lines.push(lane_use_now(lane, state))
+            let left_lines: Vec<str> = []
+            left_lines.push("${window.label} ${std.text.fmt_f64_fixed_ties_even(window.remaining_pct, 0u64)}%")
+            let reset_lines: Vec<str> = []
+            reset_lines.push(reset_display(window))
+            let pace_lines: Vec<str> = []
+            pace_lines.push(window_pace_text(window))
+            let rate_lines: Vec<str> = []
+            rate_lines.push(day_cell(window))
+            let rate_burn: Vec<Option<f64>> = []
+            rate_burn.push(burn)
+            rows.push(row_of(lane, move best_lines, move use_lines, move left_lines, move reset_lines, move pace_lines, move rate_lines, move rate_burn, burn, window.remaining_pct))
+            continue
+        }
+
+        let budget = window_budget(lane)
+        if budget.is_empty() { continue }
+        let burn = lane_pace(lane)
+        let low = budget[0].clone()
+        for k in 1u64..budget.len() {
+            if budget[k].remaining_pct < low.remaining_pct { low = budget[k].clone() }
+        }
+        let best: str = if lane.provider == "opencode-go" && state.free_pool.status == "FREE" {
+            "Paid fallback"
+        } else {
+            best_for(lane.provider, EM_DASH)
+        }
+        let best_lines: Vec<str> = []
+        best_lines.push(best)
+        let use_lines: Vec<str> = []
+        use_lines.push(lane_use_now(lane, state))
+        let left_lines: Vec<str> = []
+        for k in 0u64..budget.len() {
+            left_lines.push("${budget[k].label} ${std.text.fmt_f64_fixed_ties_even(budget[k].remaining_pct, 0u64)}%")
+        }
+        let pace_lines: Vec<str> = []
+        for k in 0u64..budget.len() { pace_lines.push(window_pace_text(budget[k])) }
+        if lane.provider == "opencode-go" && debug && go.daily_burn_pct is .Some(value) && value > 3.3 {
+            pace_lines.push("rolling 24h model spend")
+        }
+        let reset_lines: Vec<str> = []
+        for k in 0u64..budget.len() { reset_lines.push(reset_display(budget[k])) }
+        let (rate_lines, rate_burns) = rate_cells(budget)
+        rows.push(row_of(lane, move best_lines, move use_lines, move left_lines, move reset_lines, move pace_lines, move rate_lines, move rate_burns, burn, low.remaining_pct))
+    }
+
+    let pool = state.free_pool.clone()
+    let is_free = pool.status == "FREE"
+    let free_exhausted = !is_free
+    let left_status: str = if is_free {
+        "24h open"
+    } else if pool.status == "EXHAUSTED" || pool.status == "BUFFER" {
+        "24h 0%"
+    } else {
+        "off"
+    }
+    let use_text: str = if is_free { "ds-1214-free" } else { EM_DASH.clone() }
+    let reset_text: str = match pool.resets_in.clone() {
+        .Some(text) => if text.len > 0u64 { text } else { EM_DASH.clone() }
+        .None => EM_DASH.clone()
+    }
+    let free_status: str = if pool.status == "BUFFER" { "EXHAUSTED" } else { pool.status.clone() }
+    let free_pace: Vec<str> = []
+    free_pace.push(free_table_pace(pool))
+    let free_rate: Vec<str> = []
+    free_rate.push(EM_DASH.clone())
+    let free_rate_burns: Vec<Option<f64>> = []
+    free_rate_burns.push(.None)
+    let free_row = TableRow {
+        name: "oc-free"
+        provider: "opencode-free"
+        best: ["free"]
+        use_now: [use_text]
+        left: [left_status]
+        resets: [reset_text]
+        pace: free_pace
+        rate: free_rate
+        rate_burns: free_rate_burns
+        pace_burn: .None
+        left_min: if is_free { 100.0 } else { 0.0 }
+        status: free_status
+        throttle: false
+    }
+
+    let usable: Vec<TableRow> = []
+    let throttled: Vec<TableRow> = []
+    for i in 0u64..rows.len() {
+        if rows[i].throttle { throttled.push(rows[i].clone()) } else { usable.push(rows[i].clone()) }
+    }
+    usable.sort_by(|a: TableRow, b: TableRow| -> std.Ordering { cmp_push(a, b) })
+    throttled.sort_by(|a: TableRow, b: TableRow| -> std.Ordering { cmp_push(a, b) })
+
+    let all_rows: Vec<RowItem> = []
+    if !free_exhausted { all_rows.push(RowItem.Row(free_row.clone())) }
+    for i in 0u64..usable.len() { all_rows.push(RowItem.Row(usable[i].clone())) }
+    if !throttled.is_empty() {
+        all_rows.push(RowItem.Divider("throttled"))
+        for i in 0u64..throttled.len() { all_rows.push(RowItem.Row(throttled[i].clone())) }
+    }
+    if free_exhausted {
+        all_rows.push(RowItem.Divider("exhausted"))
+        all_rows.push(RowItem.Row(free_row))
+    }
+
+    AssembledRows { all_rows: all_rows, pool: pool }
+}
+
+/// Python `detail_lines`: the `--details` block of the wide table.
+pub fn detail_lines(state: State) -> Vec<str> {
+    let pool = state.free_pool.clone()
+    let limits = state.free_flash.limits.clone()
+    let disc = state.opendesign.clone()
+    let out: Vec<str> = []
+    let last_hit: str = match pool.last_hit_iso.clone() {
+        .Some(stamp) => "; last hit ${stamp}"
+        .None => ""
+    }
+    let pool_line = free_pool_line(pool)
+    out.push("  oc-free pool: ${pool_line}${last_hit}")
+    let track_line = free_track_line(pool)
+    out.push("  oc-free 24h track: ${track_line}")
+    match limits {
+        .Some(known) => {
+            let summary = free_flash_limits_summary(.Some(known.clone())) ?? "limits unknown"
+            let promo: str = if known.promo.is_empty() { "" } else { "; ${known.promo}" }
+            out.push("  Free Flash 1214: ${summary}${promo}")
+        }
+        .None => {}
+    }
+    for i in 0u64..state.lanes.len() {
+        let lane = state.lanes[i].clone()
+        if !lane.available { continue }
+        out.push("  ${lane.name} (${lane.status})")
+        if lane.provider == "opendesign" {
+            let dollar: str = "$"
+            out.push("    role: Primary swarm / ds-1214 \u{b7} model ${OPENDESIGN_ECO}")
+            out.push("    plan: US${dollar}290/mo Coding Plan \u{b7} US${dollar}74/7d Eco pool \u{b7} no 5h rolling cap \u{b7} 20 concurrent")
+            out.push("    top credits: US${dollar}20/mo window-free separate wallet")
+            out.push("    cost: US${dollar}16 mo1 (CA${dollar}23.99 billed) / US${dollar}20 reg (CA${dollar}29.99 billed)")
+            let pool_7d: f64 = if disc.pool_7d_usd == 0.0 { OPENDESIGN_POOL_7D_USD } else { disc.pool_7d_usd }
+            let spend = std.text.fmt_f64_fixed_ties_even(disc.spend_7d_usd, 2u64)
+            let total = std.text.fmt_f64_fixed_ties_even(pool_7d, 0u64)
+            out.push("    local 7d opendesign/* spend: ${dollar}${spend}/${dollar}${total} (manual check; local estimate, not server %)")
+            continue
+        }
+        for k in 0u64..lane.windows.len() {
+            let window = lane.windows[k].clone()
+            let extra: str = match window.spent.clone() {
+                .Some(text) => if text.len == 0u64 { "" } else { " [${text}]" }
+                .None => ""
+            }
+            let resets_at: str = match window.resets_at.clone() {
+                .Some(text) => text
+                .None => EM_DASH.clone()
+            }
+            let remaining = std.text.fmt_f64_fixed_ties_even(window.remaining_pct, 0u64)
+            let sustain = fmt_sustain(window)
+            let pace = pace_text(window.burn_multiple)
+            let line: str = "    "
+            line.push(pad(window.label, 7u64, false))
+            line.push(" ")
+            line.push(pad(remaining, 3u64, true))
+            line.push("%  ")
+            line.push(pad(window.resets_in, 9u64, false))
+            line.push(" ")
+            line.push(pad(sustain, 28u64, false))
+            line.push(" ")
+            line.push(pad(pace, 22u64, false))
+            line.push(" ")
+            line.push(resets_at)
+            line.push(extra)
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Python `allowance_text`: `0.9%/d \u{b7} 0.04%/h`.
+pub fn allowance_text(daily_pct: f64) -> str {
+    "${std.text.fmt_f64_fixed_ties_even(daily_pct, 1u64)}%/d \u{b7} ${pct_per_hour(daily_pct)}%/h"
+}
+
+/// Python `STATUS_TEXT.get(status, status)`.
+pub fn status_text(status: str) -> str {
+    for (name, text) in STATUS_TEXT {
+        if status == name { return text.clone() }
+    }
+    status.clone()
+}
+
+/// Python `span_of`: the low and high of a list, ignoring a lone `NaN` like
+/// Rust's `f64::min`/`max`.
+pub fn span_of(values: [f64]) -> (Option<f64>, Option<f64>) {
+    let low: Option<f64> = .None
+    let high: Option<f64> = .None
+    for i in 0u64..values.len() {
+        let value = values[i]
+        low = .Some(match low {
+            .Some(best) => std.num.min(best, value)
+            .None => value
+        })
+        high = .Some(match high {
+            .Some(best) => std.num.max(best, value)
+            .None => value
+        })
+    }
+    (low, high)
+}
