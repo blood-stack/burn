@@ -1,0 +1,59 @@
+/// `dwidth` and `pad` must match the Python helpers in `executable_ai-pace` for
+/// every code point of the committed golden table.
+namespace burncore
+
+test "every code point matches the golden table" {
+    provide { std.sys.Host } {
+        // One byte per code point for 0..0x30000; generated from Python's `char_width`.
+        let table = std.sys.Fs.read("tests/golden/width_table.bin")?
+        assert table.len() == 196608
+        let checked: u64 = 0
+        for cp in 0..table.len() {
+            let raw: u8 = table[cp]
+            if cp >= 0xD800 && cp <= 0xDFFF {
+                // Blood has no `str` for a surrogate; the table marks them 255.
+                std.test.assert_eq("U+$cp surrogate sentinel", raw, 255u8)
+                continue
+            }
+            let expected: u64 = if raw == 255u8 { 1u64 } else { raw.to_u64() }
+            std.test.assert_eq("U+$cp width", dwidth(std.text.from_scalar(cp.to_u32())), expected)
+            checked = checked + 1u64
+        }
+        assert checked == 196608 - 2048
+    }
+}
+
+test "variation selector pairs are two wide" {
+    // Base below U+1F000 plus U+FE0F counts 2 even though each char is narrower.
+    assert dwidth("\u{263A}\u{FE0F}") == 2
+    assert dwidth("\u{2708}\u{FE0F}") == 2
+    // A base that is already wide keeps its width; the selector adds nothing.
+    assert dwidth("\u{1F600}\u{FE0F}") == 2
+    // A lone selector is zero width.
+    assert dwidth("\u{FE0F}") == 0
+}
+
+test "combining marks and joiners are zero width" {
+    assert dwidth("e\u{0301}") == 1
+    assert dwidth("\u{200D}") == 0
+    assert dwidth("a\u{200D}b") == 2
+    assert dwidth("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}") == 6
+}
+
+test "code points past the table are two wide" {
+    // Python's `ord(ch) >= 0x1F000` fallback covers everything past the table.
+    assert dwidth("\u{30000}") == 2
+    assert dwidth("\u{10FFFF}") == 2
+}
+
+test "pad matches python" {
+    assert pad("abc", 5, false) == "abc  "
+    assert pad("abc", 5, true) == "  abc"
+    assert pad("abc", 3, false) == "abc"
+    assert pad("toolong", 3, false) == "toolong"
+    assert pad("", 0, false) == ""
+    assert pad("", 2, true) == "  "
+    // Two wide chars measure 4 cells, so six cells leave a two-space gap.
+    assert pad("\u{65E5}\u{672C}", 6, false) == "\u{65E5}\u{672C}  "
+    assert pad("\u{1F600}", 4, true) == "  \u{1F600}"
+}
