@@ -1,4 +1,254 @@
 /// Phone-width cards.
+///
+/// Ports `src/mobile/{mod,cards}.rs`. Row assembly, formatters, wrapping,
+/// colours and the `--model-bench` block are owned by `rows`, `pace`, `text`,
+/// `style`, `wrap` and `bench_render`; this file adds the card-only helpers.
 namespace burncore
 
-pub fn render_mobile(state: State, width: u64, plain: bool, color: bool, details: bool, debug: bool) -> str { unported() }
+/// A Python `\w` byte for the Toronto clock stamp.
+priv fn word_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    if b == 95u8 { return true }
+    b >= 128u8
+}
+
+/// An ASCII decimal digit.
+priv fn digit_byte(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Python's `\b(\w{3} \d{2}:\d{2} \w+)\b` clock search on the Toronto stamp.
+pub fn clock_stamp(toronto: str) -> Option<str> {
+    let at: u64 = 0
+    while at < toronto.len {
+        let boundary: bool = if at == 0u64 { true } else { !word_byte(toronto.byte(at - 1u64)) }
+        if boundary {
+            let word_end: u64 = at
+            while word_end < toronto.len && word_byte(toronto.byte(word_end)) { word_end = word_end + 1u64 }
+            let date_start: u64 = word_end + 1u64
+            if word_end - at == 3u64 && word_end < toronto.len && toronto.byte(word_end) == 32u8 && date_start + 6u64 <= toronto.len {
+                if digit_byte(toronto.byte(date_start))
+                    && digit_byte(toronto.byte(date_start + 1u64))
+                    && toronto.byte(date_start + 2u64) == 58u8
+                    && digit_byte(toronto.byte(date_start + 3u64))
+                    && digit_byte(toronto.byte(date_start + 4u64))
+                    && toronto.byte(date_start + 5u64) == 32u8
+                {
+                    let zone_start: u64 = date_start + 6u64
+                    let zone_end: u64 = zone_start
+                    while zone_end < toronto.len && word_byte(toronto.byte(zone_end)) { zone_end = zone_end + 1u64 }
+                    if zone_end > zone_start { return .Some(toronto[at..zone_end].clone()) }
+                }
+            }
+        }
+        at = at + 1u64
+    }
+    .None
+}
+
+/// The glyph or its ASCII fallback under `--plain`.
+pub fn icon(glyph: str, fallback: str, plain: bool) -> str {
+    if plain { fallback.clone() } else { glyph.clone() }
+}
+
+/// Python `status_glyph`: one glyph per lane status, empty when unknown.
+pub fn status_glyph(status: str) -> str {
+    if status == "USE NOW (EXPIRING)" { return "\u{1f7e2}" }
+    if status == "SURPLUS" { return "\u{1f4b0}" }
+    if status == "ON PACE" { return "\u{1f7e9}" }
+    if status == "THROTTLE" { return "\u{1f525}" }
+    if status == "INFO" { return "\u{2139}\u{fe0f}" }
+    if status == "NO DATA" || status == "UNKNOWN" || status == "DISABLED" { return "\u{2754}" }
+    if status == "FREE" { return "\u{1f193}" }
+    if status == "EXHAUSTED" { return "\u{26d4}" }
+    if status == "BUFFER" { return "\u{26a0}\u{fe0f}" }
+    ""
+}
+
+/// The lane behind a card row, chosen by the row's provider and name.
+priv fn lane_of(state: State, provider: str, name: str) -> Option<Lane> {
+    for i in 0u64..state.lanes.len() {
+        let lane = state.lanes[i].clone()
+        if lane.available && lane.provider == provider && lane.name == name { return .Some(lane) }
+    }
+    .None
+}
+
+/// The first value, or `""` for an empty list.
+priv fn first_text(values: Vec<str>) -> str { first_text_at(values, 0u64) }
+
+/// The value at `at`, or `""` when the list is shorter.
+priv fn first_text_at(values: Vec<str>, at: u64) -> str {
+    if at >= values.len() { return "" }
+    values[at].clone()
+}
+
+/// `reset {text}` when there is a countdown worth showing.
+priv fn reset_token(reset: str, plain: bool) -> str {
+    if reset.len == 0u64 || reset == EM_DASH || reset == "-" { return "" }
+    "reset ${asc(reset, plain)}"
+}
+
+/// A colourless `render_kimi` painter, as `render_mobile` passes.
+priv fn card_identity(text: str, _style: Option<str>) -> str { text.clone() }
+
+/// Phone-width cards: one compact block per lane instead of the wide table.
+pub fn render_mobile(state: State, width: u64, plain: bool, color: bool, details: bool, debug: bool) -> str {
+    let card_width = std.num.max(width, 20u64)
+    let assembled = assemble_rows(state, debug)
+    let rows = assembled.all_rows
+    let out: Vec<str> = []
+    let bullet: str = "\u{b7}"
+
+    let alerts: Vec<Warning> = []
+    for i in 0u64..state.warnings.len() {
+        if !state.warnings[i].text.starts_with("THROTTLE ") { alerts.push(state.warnings[i].clone()) }
+    }
+    if !alerts.is_empty() {
+        out.push(paint("${icon("\u{26a0}\u{fe0f}", "!", plain)} Critical", .Some("bold"), plain, color))
+        for i in 0u64..alerts.len() {
+            let wrapped = wrap_text(alerts[i].text, card_width, "  ")
+            for j in 0u64..wrapped.len() { out.push(paint(wrapped[j], .Some("yellow"), plain, color)) }
+        }
+        out.push("")
+    }
+
+    let table_icon = icon("\u{1f4ca}", "#", plain)
+    let head: str = match clock_stamp(state.toronto) {
+        .Some(stamp) => "${table_icon} Quota $bullet ${stamp}"
+        .None => "${table_icon} Quota $bullet ${state.toronto}"
+    }
+    let head: str = if dwidth(head) > card_width { "${table_icon} Quota" } else { head }
+    out.push(paint(head, .Some("bold"), plain, color))
+
+    let rule_char: str = if plain { "-" } else { "\u{2500}" }
+    let rule = paint(std.text.repeat(rule_char, card_width), .Some("dim"), plain, color)
+
+    for i in 0u64..rows.len() {
+        out.push(rule.clone())
+        let row = match rows[i] {
+            .Divider(label) => {
+                out.push(paint("${icon("\u{1f525}", "!", plain)} back off $bullet ${label}", .Some("red"), plain, color))
+                continue
+            }
+            .Row(value) => value.clone()
+        }
+        let status = row.status.clone()
+        let glyph: str = if plain { "" } else { status_glyph(status) }
+        let name = abbrev_ds(asc(row.name, plain))
+        let label: str = match row.pace_burn {
+            .None => std.text.lower(status_text(status))
+            .Some(burn) => {
+                if burn < 0.85 {
+                    pace_advice(.Some(burn)) ?? pace_text(.Some(burn))
+                } else if burn <= 1.25 {
+                    pace_text(.Some(burn))
+                } else {
+                    "${pace_text(.Some(burn))} $bullet ease off"
+                }
+            }
+        }
+        let head_name: str = if glyph.len == 0u64 { name } else { "${glyph} ${name}" }
+        let head_tokens: Vec<str> = []
+        head_tokens.push(head_name)
+        head_tokens.push(label)
+        let use_now: str = if row.provider == "opencode-free" { EM_DASH.clone() } else { first_text(row.use_now) }
+        if use_now != EM_DASH && use_now != "-" {
+            head_tokens.push("\u{2192} ${abbrev_ds(use_now)}")
+        }
+        let head_lines = wrap_tokens(head_tokens, card_width, "", "  ", "\u{20}\u{b7}\u{20}")
+        let head_style: Option<str> = .Some(status_color(status) ?? "bold")
+        for j in 0u64..head_lines.len() {
+            out.push(paint(head_lines[j], head_style, plain, color))
+        }
+
+        let left_style: str = if row.left_min >= 50.0 {
+            "green"
+        } else if row.left_min >= 20.0 {
+            "yellow"
+        } else {
+            "red"
+        }
+        let tokens: Vec<str> = []
+        if row.provider == "opendesign" {
+            tokens.push(first_text(row.left))
+            match lane_of(state, row.provider, row.name) {
+                .Some(lane) => {
+                    if lane.windows.len() > 0u64 {
+                        match lane.windows[0].sustain_pct_day {
+                            .Some(sustain) => tokens.push(allowance_text(sustain))
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let reset = reset_token(first_text(row.resets), plain)
+            if reset.len > 0u64 { tokens.push(reset) }
+        } else if row.provider == "opencode-free" {
+            tokens.push(asc(first_text(row.left), plain))
+            if row.pace.len() > 0u64 { tokens.push(asc(first_text(row.pace), plain)) }
+            let reset = reset_token(first_text(row.resets), plain)
+            if reset.len > 0u64 { tokens.push(reset) }
+        } else {
+            for k in 0u64..row.left.len() {
+                let token = row.left[k].clone()
+                let reset = first_text_at(row.resets, k)
+                if reset.len > 0u64 && reset != EM_DASH && reset != "-" { token.push(" (${asc(reset, plain)})") }
+                tokens.push(token)
+                tokens.push(asc(first_text_at(row.pace, k), plain))
+            }
+            match lane_of(state, row.provider, row.name) {
+                .Some(lane) => match lane_daily_allowance(lane) {
+                    .Some(daily) => tokens.push(allowance_text(daily))
+                    .None => {}
+                }
+                .None => {}
+            }
+        }
+        let left_option: Option<str> = .Some(left_style)
+        let token_lines = wrap_tokens(tokens, card_width, "  ", "  ", "\u{20}\u{b7}\u{20}")
+        for j in 0u64..token_lines.len() {
+            out.push(paint(token_lines[j], left_option, plain, color))
+        }
+    }
+
+    if details {
+        out.push("")
+        out.push(paint("Details", .Some("bold"), plain, color))
+        let lines = detail_lines(state)
+        for i in 0u64..lines.len() {
+            let line = lines[i].clone()
+            if line.trim().len == 0u64 {
+                out.push("")
+            } else {
+                let wrapped = wrap_text(line.trim(), card_width, "  ")
+                for j in 0u64..wrapped.len() { out.push(wrapped[j].clone()) }
+            }
+        }
+    }
+    if debug {
+        let kimi_lines = render_kimi(state, false, true, false, card_identity)
+        if !kimi_lines.is_empty() {
+            out.push("")
+            for i in 0u64..kimi_lines.len() {
+                let line = kimi_lines[i].clone()
+                if line.trim().len == 0u64 {
+                    out.push("")
+                } else {
+                    let wrapped = wrap_text(line.trim(), card_width, "  ")
+                    for j in 0u64..wrapped.len() { out.push(wrapped[j].clone()) }
+                }
+            }
+        }
+    }
+
+    let text = abbrev_ds(std.text.join(out, "\n"))
+    if color && !plain {
+        let lines = std.text.split(text, "\n")
+        let painted: Vec<str> = []
+        for i in 0u64..lines.len() { painted.push("${TERMINAL_BASE}${lines[i]}${TERMINAL_RESET}") }
+        return std.text.join(painted, "\n")
+    }
+    text
+}

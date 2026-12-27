@@ -1,0 +1,121 @@
+/// `core/mobile.blood` parity with `src/mobile/{mod,cards}.rs` and the Python
+/// `render_mobile` output recorded in `tests/golden/render_cases.jsonl`
+/// (Rust `every_mobile_case_is_byte_identical`, `tests/golden_mobile.rs`).
+namespace burncore
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn m_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id {
+            let body = cases[i].get("state") ?? .Null
+            return std.json.decode<State>(body.encode())?
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden state $id", found: .Missing }
+}
+
+/// A boolean member of a render case, defaulting to `false`.
+priv fn m_bool(case: std.json.Value, key: str) -> bool {
+    match case.get(key) ?? .Null {
+        .Bool(b) => b
+        _ => false
+    }
+}
+
+/// A width member of a render case, defaulting to `0`.
+priv fn m_u64(case: std.json.Value, key: str) -> u64 {
+    match case.get(key) ?? .Null {
+        .Number(n) => std.text.parse_u64(n.text) ?? 0u64
+        _ => 0u64
+    }
+}
+
+/// The first line that differs, for a readable failure.
+priv fn m_diff(got: str, want: str) -> str {
+    let got_lines = std.text.split(got, "\n")
+    let want_lines = std.text.split(want, "\n")
+    let shorter: u64 = if got_lines.len() < want_lines.len() { got_lines.len() } else { want_lines.len() }
+    for i in 0u64..shorter {
+        if got_lines[i] != want_lines[i] {
+            return "line ${i + 1u64}: got <${got_lines[i]}> want <${want_lines[i]}>"
+        }
+    }
+    if got_lines.len() != want_lines.len() {
+        return "line count: got ${got_lines.len()} want ${want_lines.len()}"
+    }
+    "identical"
+}
+
+/// Every `mobile` case rendered byte for byte; the plan counts 56 of the 952
+/// render cases.
+test "every_mobile_case_is_byte_identical" {
+    provide { std.sys.Host } {
+        let states = burngolden.lines("state_cases.jsonl")?
+        assert states.len() == 28u64
+        let cases = burngolden.lines("render_cases.jsonl")?
+        assert cases.len() == 952u64
+        let checked: u64 = 0u64
+        for i in 0u64..cases.len() {
+            if burngolden.text(cases[i], "kind") != "mobile" { continue }
+            let id = burngolden.text(cases[i], "id")
+            let state = m_state(states, burngolden.text(cases[i], "state"))?
+            let got = render_mobile(
+                state,
+                m_u64(cases[i], "width"),
+                m_bool(cases[i], "plain"),
+                m_bool(cases[i], "color"),
+                m_bool(cases[i], "details"),
+                m_bool(cases[i], "debug"),
+            )
+            let want = burngolden.text(cases[i], "expected")
+            if got != want {
+                std.test.fail_msg("mobile $id: ${m_diff(got, want)}")
+            }
+            std.test.assert_eq("mobile $id", got, want)
+            checked = checked + 1u64
+        }
+        assert checked == 56u64
+    }
+}
+
+/// Rust `status_glyph` and `icon`: one glyph per status, and plain mode.
+test "status_glyph_maps_every_status" {
+    let cases: [(str, str); 12] = [
+        ("USE NOW (EXPIRING)", "\u{1f7e2}"),
+        ("SURPLUS", "\u{1f4b0}"),
+        ("ON PACE", "\u{1f7e9}"),
+        ("THROTTLE", "\u{1f525}"),
+        ("INFO", "\u{2139}\u{fe0f}"),
+        ("NO DATA", "\u{2754}"),
+        ("UNKNOWN", "\u{2754}"),
+        ("FREE", "\u{1f193}"),
+        ("EXHAUSTED", "\u{26d4}"),
+        ("DISABLED", "\u{2754}"),
+        ("BUFFER", "\u{26a0}\u{fe0f}"),
+        ("WEIRD", ""),
+    ]
+    assert cases.len() == 12
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("status_glyph ${c.0}", status_glyph(c.0), c.1)
+    }
+    std.test.assert_eq("icon plain", icon("\u{1f4ca}", "#", true), "#")
+    std.test.assert_eq("icon colour", icon("\u{1f4ca}", "#", false), "\u{1f4ca}")
+}
+
+/// Python's clock regex only shortens a stamp like `Tue 14:00 EST`; the full
+/// `Tue 2026-12-15 14:00 EST` stamp stays whole, as the goldens show.
+test "clock_stamp_shortens_only_matching_stamps" {
+    match clock_stamp("Tue 2026-12-15 14:00 EST") {
+        .None => {}
+        .Some(text) => std.test.fail_msg("long clock: expected none, got <$text>"),
+    }
+    match clock_stamp("Tue 14:00 EST") {
+        .Some(text) => std.test.assert_eq("already short", text, "Tue 14:00 EST"),
+        .None => std.test.fail_msg("already short: expected Tue 14:00 EST"),
+    }
+    match clock_stamp("Tue 14:00") {
+        .None => {}
+        .Some(text) => std.test.fail_msg("no zone: expected none, got <$text>"),
+    }
+}
