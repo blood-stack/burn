@@ -1,4 +1,520 @@
 /// The Kimi and MiniMax plan benchmark.
 namespace burncore
 
-pub fn build_kimi_bench(now: f64, quota: std.json.Value, workload: Workload) -> KimiBench { unported() }
+priv const USD_CAD_FX: f64 = 1.4425
+priv const HST_RATE: f64 = 0.13
+
+/// One subscription plan's static economics.
+priv struct PlanSpec {
+    name: str,
+    monthly_usd: f64,
+    cad_monthly: f64,
+    monthly_pool_usd: f64,
+    weekly_pool_usd: f64,
+    five_hour_pool_usd: f64,
+    daily_ceiling_usd: f64,
+    monthly_requests: i64,
+    weekly_requests: i64,
+    five_hour_requests: i64,
+    upgrade_cad: Option<f64>,
+}
+
+/// The Kimi guardrail's quota inputs.
+priv struct QuotaView {
+    remaining: QuotaRemaining,
+    provider: Option<std.json.Value>,
+}
+
+/// Python `_fill_plan_replay` values, already rounded.
+@derive(Copy)
+priv struct ReplayValues {
+    tokens_primary: Option<f64>,
+    tokens_hybrid: Option<f64>,
+    copies_primary: Option<f64>,
+    copies_hybrid: Option<f64>,
+}
+
+/// Python `_cycle_burn` output.
+@derive(Copy)
+priv struct CycleBurn {
+    pct: Option<f64>,
+    usd: [Option<f64>; 2],
+}
+
+/// Python `a // b` for floats, without bare `%` on values that can be negative.
+priv fn py_floor_div(a: f64, b: f64) -> f64 {
+    let modulo = float_mod(a, b)
+    let div = (a - modulo) / b
+    let floor = div.floor()
+    if div != 0.0 && div - floor > 0.5 { floor + 1.0 } else { floor }
+}
+
+/// One JSON field, or `.None` when absent.
+priv fn bench_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn bench_num_at(v: std.json.Value, key: str) -> Option<f64> {
+    match bench_field(v, key) { .Some(x) => x.as_f64(), .None => .None }
+}
+
+priv fn bench_str_at(v: std.json.Value, key: str) -> Option<str> {
+    match bench_field(v, key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+/// Python `_parse_ts`, through the shared pace parser.
+priv fn bench_ts(value: Option<str>) -> Option<f64> {
+    parse_ts(value)
+}
+
+/// The first window whose id is one of `ids`.
+priv fn remaining_window(windows: Vec<std.json.Value>, ids: Vec<str>) -> Option<f64> {
+    for window in windows {
+        let id = bench_str_at(window, "id") ?? ""
+        if ids.contains(id) { return bench_num_at(window, "percentRemaining") }
+    }
+    .None
+}
+
+/// Python `_new_spend()` finished with zero rates.
+priv fn zero_spend() -> Spend {
+    Spend {
+        tokens: Tokens { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        steps: 0,
+        db_cost: 0.0,
+        total_tokens: 0,
+        cost_usd: 0.0,
+    }
+}
+
+/// Python `_quota_remaining` plus the raw provider payload used by `_cycle_burn`.
+priv fn quota_view(quota: std.json.Value) -> QuotaView {
+    let provider: Option<std.json.Value> = .None
+    match bench_field(quota, "providers") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items[i].clone()
+                if bench_str_at(item, "provider") is .Some(name) && name == "opencode-go" {
+                    provider = .Some(item)
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    let windows: Vec<std.json.Value> = []
+    if provider is .Some(p) {
+        match bench_field(p, "windows") {
+            .Some(.List { items }) => {
+                for i in 0u64..items.len() { windows.push(items[i].clone()) }
+            }
+            _ => {}
+        }
+    }
+    QuotaView {
+        remaining: QuotaRemaining {
+            five_hour: remaining_window(windows, ["rolling", "five_hour"]),
+            seven_day: remaining_window(windows, ["weekly", "seven_day"]),
+            thirty_day: remaining_window(windows, ["monthly", "thirty_day"]),
+        },
+        provider,
+    }
+}
+
+/// Python `_cycle_burn`: monthly-cycle burn percent and its USD equivalents.
+priv fn cycle_burn(now: f64, provider: Option<std.json.Value>, monthly_pools: [f64; 2]) -> CycleBurn {
+    let burn_pct: Option<f64> = .None
+    if provider is .Some(p) {
+        if bench_field(p, "windows") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let window = items[i].clone()
+                let id = bench_str_at(window, "id") ?? ""
+                if id != "monthly" && id != "thirty_day" { continue }
+                if bench_num_at(window, "percentRemaining") is .Some(percent) {
+                    if bench_ts(bench_str_at(window, "resetsAt")) is .Some(reset_ts) && reset_ts != 0.0 {
+                        let days_left = std.num.max((reset_ts - now) / 86_400.0, 0.05)
+                        let elapsed = 30.0 - days_left
+                        if elapsed > 0.05 { burn_pct = .Some((100.0 - percent) / elapsed) }
+                    }
+                }
+                break
+            }
+        }
+    }
+    CycleBurn {
+        pct: burn_pct,
+        usd: [
+            match burn_pct { .Some(pct) => .Some(pct / 100.0 * monthly_pools[0]), .None => .None },
+            match burn_pct { .Some(pct) => .Some(pct / 100.0 * monthly_pools[1]), .None => .None },
+        ],
+    }
+}
+
+/// One plan's `windows`, as Python `_fill_plan_windows` builds them.
+priv fn fill_windows(spec: PlanSpec, sessions: [(str, i64, f64); 3], remaining: QuotaRemaining, blend_primary: Option<f64>) -> PlanWindows {
+    let windows: [(str, f64, Option<f64>, Option<i64>); 3] = [
+        ("5h", spec.five_hour_pool_usd, remaining.five_hour, .Some(spec.five_hour_requests)),
+        ("7d", spec.weekly_pool_usd, remaining.seven_day, .None),
+        ("30d", spec.monthly_pool_usd, remaining.thirty_day, .None),
+    ]
+    let built: Vec<PlanWindow> = []
+    for (name, pool, pct, requests) in windows {
+        let remaining_usd: Option<f64> = match pct { .Some(p) => .Some(pool * p / 100.0), .None => .None }
+        let headroom_m: Option<f64> = match (remaining_usd, blend_primary) {
+            (.Some(usd), .Some(blend)) => if blend != 0.0 { .Some(usd / blend) } else { .None },
+            _ => .None,
+        }
+        let session_counts: Map<str, Option<i64>> = std.Map.new<str, Option<i64>>()
+        for (label, _context, cost) in sessions {
+            let count: Option<i64> = match remaining_usd {
+                .Some(usd) => .Some(py_floor_div(usd, cost).to_i64()),
+                .None => .None,
+            }
+            session_counts.insert(label.clone(), count)
+        }
+        let remaining_requests: Option<i64> = match (name, pct, requests) {
+            ("5h", .Some(p), .Some(count)) => .Some((count.to_f64() * p / 100.0).to_i64()),
+            _ => .None,
+        }
+        built.push(PlanWindow {
+            pool_usd: pool,
+            remaining_pct: pct,
+            remaining_requests,
+            remaining_usd: match remaining_usd { .Some(usd) => .Some(py_round(usd, 2u64)), .None => .None },
+            token_headroom_m: match headroom_m { .Some(head) => .Some(py_round(head, 3u64)), .None => .None },
+            sessions: session_counts,
+        })
+    }
+    PlanWindows {
+        five_hour: built[0].clone(),
+        seven_day: built[1].clone(),
+        thirty_day: built[2].clone(),
+    }
+}
+
+/// Python `_fill_plan_replay` values, already rounded.
+priv fn replay_values(monthly_pool: f64, cad: f64, blend_primary: Option<f64>, blend_hybrid: Option<f64>, cost_primary: f64, cost_hybrid: f64) -> ReplayValues {
+    let copies_primary: Option<f64> = if cost_primary > 0.0 { .Some(py_round(monthly_pool / cost_primary, 2u64)) } else { .None }
+    let copies_hybrid: Option<f64> = if cost_hybrid > 0.0 { .Some(py_round(monthly_pool / cost_hybrid, 2u64)) } else { .None }
+    let tokens_primary: Option<f64> = match blend_primary {
+        .Some(blend) => if blend != 0.0 { .Some(py_round(monthly_pool / blend / cad, 2u64)) } else { .None },
+        .None => .None,
+    }
+    let tokens_hybrid: Option<f64> = match blend_hybrid {
+        .Some(blend) => if blend != 0.0 { .Some(py_round(monthly_pool / blend / cad, 2u64)) } else { .None },
+        .None => .None,
+    }
+    ReplayValues { tokens_primary, tokens_hybrid, copies_primary, copies_hybrid }
+}
+
+/// Python `kimi_specs()[which]`, rebuilt per call so no plan spec is copied.
+priv fn kimi_spec(which: u64) -> PlanSpec {
+    let cad_go = py_round(10.00 * USD_CAD_FX * (1.0 + HST_RATE), 2u64)
+    let cad_plus = py_round(40.00 * USD_CAD_FX * (1.0 + HST_RATE), 2u64)
+    let upgrade = py_round(cad_plus - cad_go, 2u64)
+    if which == 0u64 {
+        PlanSpec {
+            name: "Go",
+            monthly_usd: 10.00,
+            cad_monthly: cad_go,
+            monthly_pool_usd: 60.00,
+            weekly_pool_usd: 30.00,
+            five_hour_pool_usd: 12.00,
+            daily_ceiling_usd: 2.00,
+            monthly_requests: 588,
+            weekly_requests: 294,
+            five_hour_requests: 158,
+            upgrade_cad: .None,
+        }
+    } else {
+        PlanSpec {
+            name: "Go Plus",
+            monthly_usd: 40.00,
+            cad_monthly: cad_plus,
+            monthly_pool_usd: 120.00,
+            weekly_pool_usd: 60.00,
+            five_hour_pool_usd: 24.00,
+            daily_ceiling_usd: 4.00,
+            monthly_requests: 1180,
+            weekly_requests: 590,
+            five_hour_requests: 318,
+            upgrade_cad: .Some(upgrade),
+        }
+    }
+}
+
+/// Python `minimax_specs()[which]`.
+priv fn minimax_spec(which: u64) -> PlanSpec {
+    let cad_go = py_round(10.00 * USD_CAD_FX * (1.0 + HST_RATE), 2u64)
+    let cad_plus = py_round(40.00 * USD_CAD_FX * (1.0 + HST_RATE), 2u64)
+    let upgrade = py_round(cad_plus - cad_go, 2u64)
+    if which == 0u64 {
+        PlanSpec {
+            name: "Go",
+            monthly_usd: 10.00,
+            cad_monthly: cad_go,
+            monthly_pool_usd: 15.00,
+            weekly_pool_usd: 7.50,
+            five_hour_pool_usd: 3.00,
+            daily_ceiling_usd: 0.50,
+            monthly_requests: 3950,
+            weekly_requests: 1975,
+            five_hour_requests: 790,
+            upgrade_cad: .None,
+        }
+    } else {
+        PlanSpec {
+            name: "Go Plus",
+            monthly_usd: 40.00,
+            cad_monthly: cad_plus,
+            monthly_pool_usd: 60.00,
+            weekly_pool_usd: 30.00,
+            five_hour_pool_usd: 12.00,
+            daily_ceiling_usd: 2.00,
+            monthly_requests: 15800,
+            weekly_requests: 7900,
+            five_hour_requests: 3160,
+            upgrade_cad: .Some(upgrade),
+        }
+    }
+}
+
+/// Python `KIMI_SESSIONS`.
+priv fn kimi_sessions() -> [(str, i64, f64); 3] {
+    [
+        ("15-turn slice", 58_000, 0.29),
+        ("25-turn interactive", 84_000, 0.53),
+        ("50-turn marathon", 149_000, 1.36),
+    ]
+}
+
+/// Python `MINIMAX_SESSIONS`.
+priv fn minimax_sessions() -> [(str, i64, f64); 3] {
+    [
+        ("15-turn slice", 58_000, 0.08),
+        ("25-turn interactive", 84_000, 0.15),
+        ("50-turn marathon", 149_000, 0.39),
+    ]
+}
+
+/// Python `_new_plans` for the Kimi payload.
+priv fn kimi_plans(remaining: QuotaRemaining, blend_primary: Option<f64>, blend_hybrid: Option<f64>, cost_primary: f64, cost_hybrid: f64) -> Plans<PlanReplayKimi> {
+    Plans {
+        go: kimi_plan(kimi_spec(0u64), kimi_sessions(), remaining, blend_primary, blend_hybrid, cost_primary, cost_hybrid),
+        go_plus: kimi_plan(kimi_spec(1u64), kimi_sessions(), remaining, blend_primary, blend_hybrid, cost_primary, cost_hybrid),
+    }
+}
+
+priv fn kimi_plan(spec: PlanSpec, sessions: [(str, i64, f64); 3], remaining: QuotaRemaining, blend_primary: Option<f64>, blend_hybrid: Option<f64>, cost_primary: f64, cost_hybrid: f64) -> Plan<PlanReplayKimi> {
+    let values = replay_values(spec.monthly_pool_usd, spec.cad_monthly, blend_primary, blend_hybrid, cost_primary, cost_hybrid)
+    Plan {
+        name: spec.name.clone(),
+        monthly_usd: spec.monthly_usd,
+        cad_monthly: spec.cad_monthly,
+        daily_ceiling_usd: spec.daily_ceiling_usd,
+        monthly_pool_usd: spec.monthly_pool_usd,
+        five_hour_pool_usd: spec.five_hour_pool_usd,
+        weekly_pool_usd: spec.weekly_pool_usd,
+        monthly_requests: spec.monthly_requests,
+        five_hour_requests: spec.five_hour_requests,
+        weekly_requests: spec.weekly_requests,
+        upgrade_cad: spec.upgrade_cad,
+        replay: PlanReplayKimi {
+            usable_m_tokens_per_cad_hybrid: values.tokens_hybrid,
+            usable_m_tokens_per_cad_kimi: values.tokens_primary,
+            copies_per_month_hybrid: values.copies_hybrid,
+            copies_per_month_100pct_kimi: values.copies_primary,
+        },
+        windows: fill_windows(spec, sessions, remaining, blend_primary),
+    }
+}
+
+/// Python `_new_plans` for the MiniMax payload.
+priv fn minimax_plans(remaining: QuotaRemaining, blend_primary: Option<f64>, blend_hybrid: Option<f64>, cost_primary: f64, cost_hybrid: f64) -> Plans<PlanReplayMinimax> {
+    Plans {
+        go: minimax_plan(minimax_spec(0u64), minimax_sessions(), remaining, blend_primary, blend_hybrid, cost_primary, cost_hybrid),
+        go_plus: minimax_plan(minimax_spec(1u64), minimax_sessions(), remaining, blend_primary, blend_hybrid, cost_primary, cost_hybrid),
+    }
+}
+
+priv fn minimax_plan(spec: PlanSpec, sessions: [(str, i64, f64); 3], remaining: QuotaRemaining, blend_primary: Option<f64>, blend_hybrid: Option<f64>, cost_primary: f64, cost_hybrid: f64) -> Plan<PlanReplayMinimax> {
+    let values = replay_values(spec.monthly_pool_usd, spec.cad_monthly, blend_primary, blend_hybrid, cost_primary, cost_hybrid)
+    Plan {
+        name: spec.name.clone(),
+        monthly_usd: spec.monthly_usd,
+        cad_monthly: spec.cad_monthly,
+        daily_ceiling_usd: spec.daily_ceiling_usd,
+        monthly_pool_usd: spec.monthly_pool_usd,
+        five_hour_pool_usd: spec.five_hour_pool_usd,
+        weekly_pool_usd: spec.weekly_pool_usd,
+        monthly_requests: spec.monthly_requests,
+        five_hour_requests: spec.five_hour_requests,
+        weekly_requests: spec.weekly_requests,
+        upgrade_cad: spec.upgrade_cad,
+        replay: PlanReplayMinimax {
+            usable_m_tokens_per_cad_hybrid: values.tokens_hybrid,
+            usable_m_tokens_per_cad_minimax: values.tokens_primary,
+            copies_per_month_hybrid: values.copies_hybrid,
+            copies_per_month_100pct_minimax: values.copies_primary,
+        },
+        windows: fill_windows(spec, sessions, remaining, blend_primary),
+    }
+}
+
+/// Python `_spend_for`: rolling 24h spend, zero when missing and workload available.
+priv fn spend_for(available: bool, model_spend: Map<str, Spend>, model: str) -> Option<Spend> {
+    if !available { return .None }
+    .Some(model_spend.get_cloned_str(model) ?? zero_spend())
+}
+
+/// Python `_guardrail`.
+priv fn guardrail(model: str, spec_go: PlanSpec, spec_plus: PlanSpec, remaining: QuotaRemaining, spend: Option<Spend>, burn_pct: Option<f64>, burn_usd: [Option<f64>; 2], fallback: str) -> Guardrail {
+    let spend_available = match spend { .Some(_) => true, .None => false }
+    let rolling_usd: Option<f64> = match spend { .Some(s) => .Some(s.cost_usd), .None => .None }
+    let reasons: Vec<str> = []
+    if remaining.five_hour is .Some(value) && value < 25.0 {
+        reasons.push("5h remaining ${fmt_fixed(value, 0u64)}% < 25%")
+    }
+    if rolling_usd is .Some(amount) {
+        if amount > spec_go.daily_ceiling_usd {
+            reasons.push("${model} rolling 24h spend $${fmt_fixed(amount, 2u64)} > $${fmt_fixed(spec_go.daily_ceiling_usd, 2u64)}/day ${spec_go.name} cap")
+        }
+        if amount > spec_plus.daily_ceiling_usd {
+            reasons.push("${model} rolling 24h spend $${fmt_fixed(amount, 2u64)} > $${fmt_fixed(spec_plus.daily_ceiling_usd, 2u64)}/day ${spec_plus.name} cap")
+        }
+    }
+    let switch_to: Vec<str> = []
+    let advice: str = ""
+    if fallback == "minimax" {
+        switch_to.push(FREE_FLASH.clone())
+        switch_to.push(GO_FLASH.clone())
+        advice = if reasons.len() == 0u64 {
+            "Hold oc (${MINIMAX_M4}, low)"
+        } else {
+            "Use ocf (${FREE_FLASH}) -> ocd (${GO_FLASH}, $100/$200 cap)"
+        }
+    } else {
+        switch_to.push(FREE_FLASH.clone())
+        switch_to.push(GO_FLASH.clone())
+        switch_to.push(MINIMAX_M4.clone())
+        advice = if reasons.len() == 0u64 {
+            "Hold ${KIMI_MODEL} for bounded escalation"
+        } else {
+            "Use ocf (${FREE_FLASH}) -> ocd (${GO_FLASH}) -> oc (${MINIMAX_M4}, low)"
+        }
+    }
+    Guardrail {
+        triggered: reasons.len() != 0u64,
+        spend_available,
+        thresholds: GuardrailThresholds {
+            daily_burn_pct: 3.3,
+            rolling_24h_usd: RollingCaps { go: spec_go.daily_ceiling_usd, go_plus: spec_plus.daily_ceiling_usd },
+            five_hour_remaining_pct: 25,
+        },
+        rolling_24h_spend_usd: rolling_usd,
+        daily_burn_pct: match burn_pct { .Some(pct) => .Some(py_round(pct, 2u64)), .None => .None },
+        daily_burn_usd_go: match burn_usd[0] { .Some(usd) => .Some(py_round(usd, 2u64)), .None => .None },
+        daily_burn_usd_go_plus: match burn_usd[1] { .Some(usd) => .Some(py_round(usd, 2u64)), .None => .None },
+        five_hour_remaining_pct: remaining.five_hour,
+        reasons,
+        switch_to,
+        advice,
+    }
+}
+
+/// Python's f-string fixed-point text.
+priv fn fmt_fixed(value: f64, places: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, places)
+}
+
+/// One 3-day blended rate, present only over a nonzero total.
+priv fn blend(cost: f64, total: i64) -> Option<f64> {
+    if total != 0i64 { .Some(cost / total.to_f64() * 1_000_000.0) } else { .None }
+}
+
+/// A nonzero blended rate rounded to four places, or absent.
+priv fn rounded(value: Option<f64>) -> Option<f64> {
+    match value {
+        .Some(v) => if v != 0.0 { .Some(py_round(v, 4u64)) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn build_kimi_bench(now: f64, quota: std.json.Value, workload: Workload) -> KimiBench {
+    let view = quota_view(quota)
+    let remaining = view.remaining
+    let providers = view.provider
+
+    let total_3d: i64 = 0i64
+    let cost_kimi: f64 = 0.0
+    let cost_minimax: f64 = 0.0
+    let cost_deepseek: f64 = 0.0
+    let cost_hybrid: f64 = 0.0
+    let hybrid_modeled: Option<bool> = .None
+    if workload.windows.get_cloned_str("3d") is .Some(window) {
+        total_3d = window.total_tokens
+        cost_kimi = window.kimi_cost_usd
+        cost_minimax = window.minimax_cost_usd
+        cost_deepseek = window.deepseek_cost_usd
+        cost_hybrid = window.hybrid_cost_usd ?? 0.0
+        hybrid_modeled = window.hybrid_modeled
+    }
+    let blend_kimi = blend(cost_kimi, total_3d)
+    let blend_minimax = blend(cost_minimax, total_3d)
+    let blend_hybrid = blend(cost_hybrid, total_3d)
+
+    let kimi_plans = kimi_plans(remaining, blend_kimi, blend_hybrid, cost_kimi, cost_hybrid)
+    let minimax_plans = minimax_plans(remaining, blend_minimax, blend_hybrid, cost_minimax, cost_hybrid)
+    let kimi_burn = cycle_burn(now, providers, [kimi_spec(0u64).monthly_pool_usd, kimi_spec(1u64).monthly_pool_usd])
+    let minimax_burn = cycle_burn(now, providers, [minimax_spec(0u64).monthly_pool_usd, minimax_spec(1u64).monthly_pool_usd])
+
+    let model_spend: Map<str, Spend> = if workload.available { workload.model_spend_24h.clone() } else { std.Map.new<str, Spend>() }
+    let kimi_spend = spend_for(workload.available, workload.model_spend_24h, KIMI_MODEL)
+    let minimax_spend = spend_for(workload.available, workload.model_spend_24h, MINIMAX_M4)
+    let kimi_guard = guardrail(KIMI_MODEL, kimi_spec(0u64), kimi_spec(1u64), remaining, kimi_spend, kimi_burn.pct, kimi_burn.usd, "kimi")
+    let minimax_guard = guardrail(MINIMAX_M4, minimax_spec(0u64), minimax_spec(1u64), remaining, minimax_spend, minimax_burn.pct, minimax_burn.usd, "minimax")
+    let kimi_spend_so_far = workload.kimi_spend.clone()
+
+    let kimi_session_list: Vec<BenchSession> = []
+    for (label, context, cost) in kimi_sessions() {
+        kimi_session_list.push(BenchSession { label: label.clone(), end_context_tokens: context, cost_usd: cost })
+    }
+    let minimax_session_list: Vec<BenchSession> = []
+    for (label, context, cost) in minimax_sessions() {
+        minimax_session_list.push(BenchSession { label: label.clone(), end_context_tokens: context, cost_usd: cost })
+    }
+
+    KimiBench {
+        primary_model: MINIMAX_M4.clone(),
+        model: KIMI_MODEL.clone(),
+        rates_usd_per_million: KIMI_RATES,
+        deepseek_flash_rates_usd_per_million: DEEPSEEK_FLASH_RATES,
+        fx: Fx { usd_cad: USD_CAD_FX, hst: HST_RATE },
+        quota_remaining_pct: remaining,
+        sessions: kimi_session_list,
+        plans: kimi_plans,
+        minimax: MinimaxBench {
+            model: MINIMAX_M4.clone(),
+            rates_usd_per_million: MINIMAX_RATES,
+            sessions: minimax_session_list,
+            plans: minimax_plans,
+        },
+        workload: workload.clone(),
+        replay: BenchmarkReplay {
+            period_days: 3,
+            blended_rate_kimi_usd_per_m: rounded(blend_kimi),
+            blended_rate_minimax_usd_per_m: rounded(blend_minimax),
+            blended_rate_hybrid_usd_per_m: rounded(blend_hybrid),
+            cost_3d_kimi_usd: py_round(cost_kimi, 4u64),
+            cost_3d_minimax_usd: py_round(cost_minimax, 4u64),
+            cost_3d_deepseek_usd: py_round(cost_deepseek, 4u64),
+            cost_3d_hybrid_usd: py_round(cost_hybrid, 4u64),
+            hybrid_modeled: hybrid_modeled ?? false,
+            tokens_3d: total_3d,
+        },
+        model_spend_24h: model_spend,
+        kimi_spend_so_far,
+        guardrail: kimi_guard,
+        minimax_guardrail: minimax_guard,
+    }
+}
