@@ -5,17 +5,650 @@ pub const FREE_FLASH_MODEL_ID: str = "deepseek-v4.1-flash-free"
 
 pub const FREE_FLASH_CATALOG_URL: str = "https://opencode.ai/zen/v1/models"
 
-pub fn detect_free_quota_from_rows(now: f64, rows: UsageRows) -> FlashQuota { unported() }
+priv const FREE_FLASH_CACHE_TTL: f64 = 6.0 * 3600.0
+
+priv const QUOTA_FREE_FLASH_PROMO: str = "limited-time promo; daily free quota resets when the service retry window ends; no published rate cap"
+
+priv const HORIZON_MS: i64 = 86_400_000i64
+
+priv const BUFFER_MS: i64 = 30i64 * 60i64 * 1000i64
+
+/// Python truthiness for an optional JSON value (`if status.get("enabled")`).
+priv fn truthy(value: Option<view std.json.Value>) -> bool {
+    match value {
+        .None => false,
+        .Some(v) => match v {
+            .Null => false,
+            .Bool { value: flag } => flag
+            .Number { .. } => (v.as_f64() ?? 0.0) != 0.0
+            .Str { value: text } => text.len > 0u64
+            .List { .. } => v.len() > 0u64
+            .Object { .. } => v.len() > 0u64
+        }
+    }
+}
+
+/// Python `str(value or "")`: falsy values become empty text.
+priv fn truthy_text(value: Option<view std.json.Value>) -> str {
+    if !truthy(value) { return "" }
+    let v = value ?? return ""
+    match v {
+        .Str { value: text } => text.clone()
+        _ => std.json.Value.encode(v.clone())
+    }
+}
+
+/// Numbers Python would accept in `isinstance(v, (int, float))`.
+priv fn numeric_value(v: view std.json.Value) -> Option<f64> {
+    match v {
+        .Number { .. } => v.as_f64()
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+        _ => .None
+    }
+}
+
+priv fn numeric_field(v: std.json.Value, key: str) -> Option<f64> {
+    let found = v.get_view(key) ?? return .None
+    numeric_value(found)
+}
+
+priv fn int_field(v: std.json.Value, key: str) -> Option<i64> {
+    let found = v.get_view(key) ?? return .None
+    found.as_i64()
+}
+
+/// Python `_is_free_limit_error`: a provider quota error, not quoted text.
+priv fn is_free_limit_error(err: std.json.Value) -> bool {
+    if !err.is_object() { return false }
+    let message = std.text.lower(truthy_text(err.get_view("message")))
+    let response: Option<view std.json.Value> = err.get_view("response")
+    let response_object = match response {
+        .Some(v) => v.is_object()
+        .None => false
+    }
+    let body: str = if response_object {
+        let response_value = response ?? return false
+        std.text.lower(truthy_text(response_value.get_view("body")))
+    } else {
+        ""
+    }
+    std.text.contains(message, "free usage limit")
+        || std.text.contains(body, "freelimit")
+        || std.text.contains(body, "freeusagelimit")
+}
+
+/// One error row kept while the newest quota error is chosen.
+priv struct QuotaErrorRow {
+    row: UsageRow,
+    err: std.json.Value,
+}
+
+/// One successful free Flash step for the 30 m buffer reset.
+@derive(Copy)
+priv struct SuccessRow {
+    created_ms: i64,
+    tokens: i64,
+}
+
+/// An empty JSON list with a known element type.
+priv fn empty_json_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items: items }
+}
+
+/// Python `_free_buffer_reset_until`: earliest future ms when the 24 h usage
+/// no longer trips the 30 m buffer, counting only rows that already exist.
+priv fn free_buffer_reset_until(now_ms: i64, success_rows: Vec<SuccessRow>, limit_tokens: i64, limit_steps: i64) -> Option<i64> {
+    let rows: Vec<SuccessRow> = []
+    for row in success_rows {
+        if row.created_ms > now_ms - HORIZON_MS { rows.push(row) }
+    }
+    let events: Vec<i64> = []
+    for row in rows {
+        for expiry in [row.created_ms + HORIZON_MS, row.created_ms + BUFFER_MS] {
+            if expiry > now_ms { events.push(expiry) }
+        }
+    }
+    events.sort_by(|a: i64, b: i64| -> std.Ordering { a.cmp(b) })
+    let previous: i64 = 0i64
+    let have_previous = false
+    for i in 0u64..events.len() {
+        let event_ms = events[i]
+        if have_previous && event_ms == previous { continue }
+        let usage_tokens: i64 = 0i64
+        let usage_steps: i64 = 0i64
+        let buffer_tokens: i64 = 0i64
+        let buffer_steps: i64 = 0i64
+        let usage_lo = event_ms - HORIZON_MS
+        let buffer_lo = event_ms - BUFFER_MS
+        for row in rows {
+            if row.created_ms > usage_lo {
+                usage_tokens = usage_tokens + row.tokens
+                usage_steps = usage_steps + 1i64
+            }
+            if row.created_ms > buffer_lo {
+                buffer_tokens = buffer_tokens + row.tokens
+                buffer_steps = buffer_steps + 1i64
+            }
+        }
+        let remaining_tokens = std.num.max(limit_tokens - usage_tokens, 0i64)
+        let remaining_steps = std.num.max(limit_steps - usage_steps, 0i64)
+        if remaining_tokens > buffer_tokens && remaining_steps > buffer_steps {
+            return .Some(event_ms)
+        }
+        previous = event_ms
+        have_previous = true
+    }
+    .None
+}
+
+/// Empty quota block used by the unavailable, unreadable and missing-error paths.
+priv fn base_quota(checked: bool, reason: str) -> FlashQuota {
+    FlashQuota {
+        steps_24h: 0i64
+        tokens_24h: 0i64
+        hits_24h: 0i64
+        exhausted: false
+        checked: checked
+        track: "UNKNOWN"
+        reason: reason.clone()
+        limit_estimate: .None
+        buffer_tokens_30m: 0i64
+        buffer_steps_30m: 0i64
+        buffer_reached: false
+        buffer_until: .None
+        buffer_until_iso: .None
+        remaining_tokens: .None
+        remaining_steps: .None
+        last_hit_iso: .None
+        until: .None
+        until_iso: .None
+        retry_after_s: .None
+        source: .None
+    }
+}
+
+/// `true` when the row's model id names the free Flash model.
+priv fn free_flash_row(rows: UsageRows, row: UsageRow) -> bool {
+    let model = rows.models[row.model.to_u64()].clone()
+    let slash = if (try { std.text.rfind(model, "/")? }) is .Ok(at) { at } else { return false }
+    model[slash + 1u64..model.len].clone() == FREE_FLASH_MODEL_ID
+}
+
+/// Python `_row_tokens` over a parsed row.
+priv fn row_tokens_total(row: UsageRow) -> i64 {
+    row.tokens.input
+        + row.tokens.output
+        + row.tokens.reasoning
+        + row.tokens.cache_read
+        + row.tokens.cache_write
+}
+
+/// The row's `finish`, or `""` when it has none.
+priv fn finish_text(rows: UsageRows, row: UsageRow) -> str {
+    let bytes = UsageRows.text(rows, row.finish)
+    if (try { std.text.from_utf8_slice(bytes)? }) is .Ok(text) { text } else { "" }
+}
+
+/// Python `detect_free_quota` over already-read rows.
+pub fn detect_free_quota_from_rows(now: f64, rows: UsageRows) -> FlashQuota {
+    let since_ms = ((now - 86_400.0) * 1000.0).to_i64()
+    let now_ms = (now * 1000.0).to_i64()
+    let buffer_lo_ms = now_ms - BUFFER_MS
+    let quota = base_quota(false, "")
+
+    // Python reads the error query `order by time_created desc`, so the first
+    // match is the newest one; `hits_24h` counts only errors inside 24 h.
+    let errors: Vec<QuotaErrorRow> = []
+    for row in rows.rows {
+        if row.error.len == 0u32 { continue }
+        let bytes = UsageRows.text(rows, row.error)
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse_bytes(bytes)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let err = match parsed {
+            .Some(value) => value
+            .None => continue
+        }
+        if is_free_limit_error(err) {
+            errors.push(QuotaErrorRow { row: row, err: err })
+        }
+    }
+    errors.sort_by(|a: QuotaErrorRow, b: QuotaErrorRow| -> std.Ordering { b.row.created_ms.cmp(a.row.created_ms) })
+    let latest_error: Option<(i64, f64)> = .None
+    for entry in errors {
+        if latest_error is .None {
+            let retry_ms = numeric_field(entry.err, "retryAfterMs") ?? 0.0
+            let retry = if retry_ms > 0.0 { retry_ms } else { HORIZON_MS.to_f64() }
+            latest_error = .Some((entry.row.created_ms, retry))
+        }
+        if entry.row.created_ms < since_ms { break }
+        if rows.models[entry.row.model.to_u64()] != "?/?" { quota.hits_24h = quota.hits_24h + 1i64 }
+    }
+
+    let err_ms: Option<i64> = match latest_error {
+        .Some((created_ms, _)) => .Some(created_ms)
+        .None => .None
+    }
+    let limit_lo_ms: Option<i64> = match err_ms {
+        .Some(created_ms) => .Some(created_ms - HORIZON_MS)
+        .None => .None
+    }
+    let scan_from = match err_ms {
+        .Some(created_ms) => std.num.min(since_ms, created_ms)
+        .None => since_ms
+    }
+    let scan_from = match limit_lo_ms {
+        .Some(lo) => std.num.min(scan_from, lo)
+        .None => scan_from
+    }
+
+    let last_success_ms: Option<i64> = .None
+    let limit_tokens: i64 = 0i64
+    let limit_steps: i64 = 0i64
+    let buffer_tokens: i64 = 0i64
+    let buffer_steps: i64 = 0i64
+    let success_rows: Vec<SuccessRow> = []
+    for row in rows.rows {
+        if row.created_ms <= scan_from { continue }
+        if !free_flash_row(rows, row) { continue }
+        let finish = finish_text(rows, row)
+        let success = finish == "stop" || finish == "tool-calls" || finish == "length"
+        if !success { continue }
+        let tokens = row_tokens_total(row)
+        last_success_ms = .Some(match last_success_ms {
+            .Some(last) => std.num.max(last, row.created_ms)
+            .None => row.created_ms
+        })
+        success_rows.push(SuccessRow { created_ms: row.created_ms, tokens: tokens })
+        if row.created_ms > since_ms {
+            quota.steps_24h = quota.steps_24h + 1i64
+            quota.tokens_24h = quota.tokens_24h + tokens
+        }
+        match limit_lo_ms {
+            .Some(lo) => {
+                if row.created_ms > lo && row.created_ms <= (err_ms ?? i64.MIN) {
+                    limit_steps = limit_steps + 1i64
+                    limit_tokens = limit_tokens + tokens
+                }
+            }
+            .None => {}
+        }
+        if row.created_ms > buffer_lo_ms {
+            buffer_steps = buffer_steps + 1i64
+            buffer_tokens = buffer_tokens + tokens
+        }
+    }
+
+    quota.buffer_tokens_30m = buffer_tokens
+    quota.buffer_steps_30m = buffer_steps
+    if latest_error is .Some && (limit_steps > 0i64 || limit_tokens > 0i64) {
+        let remaining_tokens = std.num.max(limit_tokens - quota.tokens_24h, 0i64)
+        let remaining_steps = std.num.max(limit_steps - quota.steps_24h, 0i64)
+        quota.limit_estimate = .Some(LimitEstimate { tokens_24h: limit_tokens, steps_24h: limit_steps })
+        quota.remaining_tokens = .Some(remaining_tokens)
+        quota.remaining_steps = .Some(remaining_steps)
+        quota.buffer_reached = remaining_tokens <= buffer_tokens || remaining_steps <= buffer_steps
+        quota.track = if quota.buffer_reached { "BUFFER" } else { "ON_TRACK" }
+        if quota.buffer_reached {
+            match free_buffer_reset_until(now_ms, success_rows, limit_tokens, limit_steps) {
+                .Some(reset_ms) => {
+                    quota.buffer_until = .Some(reset_ms.to_f64() / 1000.0)
+                    quota.buffer_until_iso = .Some(iso_ts(reset_ms.to_f64() / 1000.0))
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let (created_ms, retry_ms) = match latest_error {
+        .Some(pair) => pair
+        .None => {
+            quota.checked = true
+            quota.reason = "no free Flash quota errors found"
+            return quota
+        }
+    }
+    quota.checked = true
+    quota.last_hit_iso = .Some(iso_ts(created_ms.to_f64() / 1000.0))
+    match last_success_ms {
+        .Some(success_ms) => if success_ms > created_ms {
+            quota.reason = "later successful free Flash message cleared earlier quota error"
+            return quota
+        }
+        .None => {}
+    }
+    let until = (created_ms.to_f64() + retry_ms) / 1000.0
+    if now >= until {
+        quota.reason = "free Flash quota retry window elapsed at ${iso_ts(until)}"
+        return quota
+    }
+    quota.exhausted = true
+    quota.until = .Some(until)
+    quota.until_iso = .Some(iso_ts(until))
+    quota.retry_after_s = .Some(retry_ms / 1000.0)
+    quota.source = .Some("opencode-session-db")
+    quota.reason = "free Flash quota exhausted until ${iso_ts(until)}"
+    quota
+}
 
 /// The verdict when the database cannot be read. `class` is Python's exception class name.
-pub fn detect_free_quota_unreadable(now: f64, class: str) -> FlashQuota { unported() }
+pub fn detect_free_quota_unreadable(now: f64, class: str) -> FlashQuota {
+    let _ = now
+    base_quota(false, "OpenCode session DB unreadable (${class}); assuming free quota available")
+}
+
+/// A parsed catalog outcome, cached without the guard's `source` label.
+priv struct CatalogStatus {
+    enabled: bool,
+    reason: Option<str>,
+    limits: Option<FlashLimits>,
+}
+
+/// Python `parse_free_flash_catalog`: is the model still listed at $0?
+priv fn parse_free_flash_catalog(payload: std.json.Value) -> CatalogStatus {
+    let rows: std.json.Value = match payload {
+        .Object { .. } => payload.get("data") ?? empty_json_list()
+        other => other.clone()
+    }
+    let rows: std.json.Value = match rows {
+        .Object { .. } => rows.get("data") ?? empty_json_list()
+        other => other
+    }
+    let row: Option<std.json.Value> = match rows {
+        .List { items } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                let id = item.get_view("id") ?? continue
+                let id_text = match id {
+                    .Str { value: text } => text.clone()
+                    _ => continue
+                }
+                if id_text == FREE_FLASH_MODEL_ID {
+                    found = .Some(item.clone())
+                    break
+                }
+            }
+            found
+        }
+        _ => .None
+    }
+    let row = match row {
+        .Some(value) => value
+        .None => return CatalogStatus { enabled: false, reason: .Some("model missing from OpenCode catalog"), limits: .None }
+    }
+    let cost: Option<std.json.Value> = match row.get_view("cost") {
+        .Some(value) => if value.is_object() { .Some(value.to_owned()) } else { .None }
+        .None => .None
+    }
+    let cost = match cost {
+        .Some(value) => value
+        .None => return CatalogStatus { enabled: false, reason: .Some("cost metadata missing for free Flash"), limits: .None }
+    }
+    let text_value: Option<std.json.Value> = match cost.get_view("text") {
+        .Some(value) => if value.is_object() { .Some(value.to_owned()) } else { .None }
+        .None => .None
+    }
+    let text_value = text_value ?? .Null
+    let input: std.json.Value = match text_value.get_view("input") {
+        .Some(value) => if value.is_object() { value.to_owned() } else { .Null }
+        .None => .Null
+    }
+    let output: std.json.Value = match text_value.get_view("output") {
+        .Some(value) => if value.is_object() { value.to_owned() } else { .Null }
+        .None => .Null
+    }
+    let cache: std.json.Value = match input.get_view("cache") {
+        .Some(value) => if value.is_object() { value.to_owned() } else { .Null }
+        .None => .Null
+    }
+    let prices: [Option<f64>; 3] = [
+        numeric_field(input, "price"),
+        numeric_field(cache, "read"),
+        numeric_field(output, "price"),
+    ]
+    let missing = prices[0] is .None || prices[1] is .None || prices[2] is .None
+    if missing {
+        return CatalogStatus { enabled: false, reason: .Some("cost metadata missing for free Flash"), limits: .None }
+    }
+    let nonzero = match prices[0] { .Some(p) => p != 0.0, .None => false }
+        || match prices[1] { .Some(p) => p != 0.0, .None => false }
+        || match prices[2] { .Some(p) => p != 0.0, .None => false }
+    if nonzero {
+        let shown: Vec<str> = []
+        let first = input.get_view("price") ?? return CatalogStatus { enabled: false, reason: .Some("cost metadata missing for free Flash"), limits: .None }
+        shown.push(std.json.Value.encode(first.to_owned()))
+        let read = cache.get_view("read") ?? return CatalogStatus { enabled: false, reason: .Some("cost metadata missing for free Flash"), limits: .None }
+        shown.push(std.json.Value.encode(read.to_owned()))
+        let last = output.get_view("price") ?? return CatalogStatus { enabled: false, reason: .Some("cost metadata missing for free Flash"), limits: .None }
+        shown.push(std.json.Value.encode(last.to_owned()))
+        return CatalogStatus {
+            enabled: false
+            reason: .Some("free Flash is not free anymore (input=${shown[0]} cache=${shown[1]} output=${shown[2]})")
+            limits: .None
+        }
+    }
+    CatalogStatus {
+        enabled: true
+        reason: .Some("free Flash catalog entry is zero-cost")
+        limits: .Some(parse_free_flash_limits(row))
+    }
+}
+
+/// Parses a cached `status` object, tolerating Python-written caches.
+priv fn catalog_status_from_value(value: std.json.Value) -> CatalogStatus {
+    let limits: Option<FlashLimits> = match value.get_view("limits") {
+        .Some(found) => if found.is_object() {
+            let limits_value = found.clone()
+            .Some(FlashLimits {
+                context: int_field(limits_value.clone(), "context")
+                output: int_field(limits_value.clone(), "output")
+                rate_limit: match limits_value.get_view("rate_limit") { .Some(v) => v.as_str(), .None => .None }
+                promo: match limits_value.get_view("promo") { .Some(v) => v.as_str() ?? QUOTA_FREE_FLASH_PROMO, .None => QUOTA_FREE_FLASH_PROMO }
+            })
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    CatalogStatus {
+        enabled: truthy(value.get_view("enabled"))
+        reason: match value.get_view("reason") { .Some(v) => v.as_str(), .None => .None }
+        limits: limits
+    }
+}
+
+priv fn CatalogStatus.into_free_flash(status: CatalogStatus, source: str) -> FreeFlash {
+    FreeFlash {
+        enabled: status.enabled
+        source: source.clone()
+        reason: status.reason.clone()
+        limits: status.limits.clone()
+        quota: .None
+        catalog_source: .None
+    }
+}
+
+/// The JSON object a `FlashLimits` serializes to.
+priv fn flash_limits_value(limits: FlashLimits) -> std.json.Value {
+    let out = std.json.object()
+    match limits.context { .Some(n) => out.push("context", std.json.Value.from_i64(n)), .None => out.push("context", .Null) }
+    match limits.output { .Some(n) => out.push("output", std.json.Value.from_i64(n)), .None => out.push("output", .Null) }
+    match limits.rate_limit { .Some(s) => out.push("rate_limit", .Str { value: s.clone() }), .None => out.push("rate_limit", .Null) }
+    out.push("promo", .Str { value: limits.promo.clone() })
+    out.finish()
+}
+
+/// The JSON object a parsed catalog status serializes to.
+priv fn catalog_status_value(status: CatalogStatus) -> std.json.Value {
+    let out = std.json.object()
+    out.push("enabled", .Bool { value: status.enabled })
+    match status.reason { .Some(reason) => out.push("reason", .Str { value: reason.clone() }), .None => {} }
+    match status.limits { .Some(limits) => out.push("limits", flash_limits_value(limits)), .None => {} }
+    out.finish()
+}
+
+/// The new `free-flash.json` document when a fetch succeeded.
+priv fn catalog_store_value(now: f64, status: CatalogStatus) -> std.json.Value {
+    let out = std.json.object()
+    out.push("checked_at", std.json.Value.from_f64(now))
+    out.push("status", catalog_status_value(status))
+    out.finish()
+}
+
+/// The normalized override text, as Rust reads `AI_PACE_FREE_FLASH`.
+priv fn normalized_override(value: str) -> str {
+    std.text.lower(std.text.trim(value))
+}
+
+priv fn is_override_text(value: str) -> bool {
+    value == "off" || value == "0" || value == "false" || value == "no" || value == "paid"
+        || value == "on" || value == "1" || value == "true" || value == "yes" || value == "free"
+}
+
+/// Whether the guard can reuse `cached` without a probe.
+priv fn cached_fresh(now: f64, cached: Option<std.json.Value>) -> bool {
+    let doc = match cached {
+        .Some(value) => value
+        .None => return false
+    }
+    if doc.get_view("status") is .None { return false }
+    let checked_at = numeric_field(doc, "checked_at") ?? return false
+    let age = now - checked_at
+    age >= 0.0 && age <= FREE_FLASH_CACHE_TTL
+}
 
 /// Whether the guard needs a fresh catalog: no override is set and `cached` is absent or over 6 h old.
-pub fn catalog_due(now: f64, override_value: str, cached: Option<std.json.Value>) -> bool { unported() }
+pub fn catalog_due(now: f64, override_value: str, cached: Option<std.json.Value>) -> bool {
+    let value = normalized_override(override_value)
+    if is_override_text(value) { return false }
+    !cached_fresh(now, cached)
+}
 
 /// `store` is the new `free-flash.json` document when a fetch succeeded.
 pub struct FlashGuard { flash: FreeFlash, store: Option<std.json.Value> }
 
 /// `cached` is the parsed `free-flash.json`. `fetched` is the catalog text or the fetch error text, and is
 /// read only when `catalog_due` says so. `quota` is one of the two `detect_*` results.
-pub fn free_flash_guard(now: f64, override_value: str, cached: Option<std.json.Value>, fetched: Result<str, str>, quota: FlashQuota) -> FlashGuard { unported() }
+pub fn free_flash_guard(now: f64, override_value: str, cached: Option<std.json.Value>, fetched: Result<str, str>, quota: FlashQuota) -> FlashGuard {
+    let value = normalized_override(override_value)
+    if value == "off" || value == "0" || value == "false" || value == "no" || value == "paid" {
+        return FlashGuard {
+            flash: FreeFlash {
+                enabled: false
+                source: "override"
+                reason: .Some("AI_PACE_FREE_FLASH=off manual override to paid Go Flash")
+                limits: .None
+                quota: .None
+                catalog_source: .None
+            }
+            store: .None
+        }
+    }
+    if value == "on" || value == "1" || value == "true" || value == "yes" || value == "free" {
+        return FlashGuard {
+            flash: FreeFlash {
+                enabled: true
+                source: "override"
+                reason: .Some("AI_PACE_FREE_FLASH=on manual override to free Flash")
+                limits: .None
+                quota: .None
+                catalog_source: .None
+            }
+            store: .None
+        }
+    }
+
+    let cached_status: Option<CatalogStatus> = match cached.clone() {
+        .Some(doc) => match doc.get_view("status") {
+            .Some(status) => .Some(catalog_status_from_value(status.clone()))
+            .None => .None
+        }
+        .None => .None
+    }
+    let fresh = cached_fresh(now, cached)
+    let store: Option<std.json.Value> = .None
+    let status = if fresh {
+        let cached_value = cached_status ?? return FlashGuard {
+            flash: FreeFlash { enabled: false, source: "cache", reason: .Some("catalog unavailable"), limits: .None, quota: .None, catalog_source: .None }
+            store: .None
+        }
+        cached_value.into_free_flash("cache")
+    } else {
+        match fetched {
+            .Ok(text) => {
+                let payload: Option<std.json.Value> = try {
+                    .Some(std.json.Value.parse(text)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                match payload {
+                    .Some(catalog) => {
+                        let parsed = parse_free_flash_catalog(catalog)
+                        store = .Some(catalog_store_value(now, parsed))
+                        parsed.into_free_flash("live")
+                    }
+                    .None => catalog_failure(now, cached_status, "invalid catalog JSON")
+                }
+            }
+            .Err(error) => catalog_failure(now, cached_status, error)
+        }
+    }
+    let status = status
+    if status.enabled {
+        if quota.exhausted {
+            status.enabled = false
+            status.catalog_source = .Some(status.source.clone())
+            status.source = "quota"
+            let reason = quota.reason.clone()
+            match status.reason {
+                .Some(parent) => if !parent.is_empty() { reason = "${reason} (${parent})" }
+                .None => {}
+            }
+            status.reason = .Some(reason)
+        } else if quota.buffer_reached {
+            status.enabled = false
+            status.catalog_source = .Some(status.source.clone())
+            status.source = "buffer"
+            let remaining_tokens = quota.remaining_tokens ?? 0i64
+            let remaining_steps = quota.remaining_steps ?? 0i64
+            let reason = "free Flash 24h track buffer reached (${fmt_tokens_short(remaining_tokens)} tok / ${remaining_steps} steps remaining, 30m buffer ${fmt_tokens_short(quota.buffer_tokens_30m)} tok / ${quota.buffer_steps_30m} steps); routing to paid Go Flash"
+            match status.reason {
+                .Some(parent) => if !parent.is_empty() { reason = "${reason} (${parent})" }
+                .None => {}
+            }
+            status.reason = .Some(reason)
+        }
+        status.quota = .Some(quota.clone())
+    }
+    FlashGuard { flash: status, store: store }
+}
+
+/// The probe-failed outcome: a stale cache when one exists, otherwise assume free.
+priv fn catalog_failure(now: f64, cached_status: Option<CatalogStatus>, error: str) -> FreeFlash {
+    let _ = now
+    match cached_status {
+        .Some(cached) => {
+            let parent = cached.reason.clone() ?? "catalog unavailable"
+            FreeFlash {
+                enabled: cached.enabled
+                source: "stale-cache"
+                reason: .Some("${parent} (stale cache; probe failed: ${error})")
+                limits: cached.limits.clone()
+                quota: .None
+                catalog_source: .None
+            }
+        }
+        .None => FreeFlash {
+            enabled: true
+            source: "probe-failed"
+            reason: .Some("catalog probe failed with no cache: ${error}; assuming free")
+            limits: .Some(parse_free_flash_limits(std.json.object().finish()))
+            quota: .None
+            catalog_source: .None
+        }
+    }
+}

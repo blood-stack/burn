@@ -1,0 +1,175 @@
+/// Free Flash guard parity with `src/quota.rs` and its Python-recorded goldens.
+namespace burncore
+
+/// A row as `read_rows` hands it to the detector: same `id`, created time and `data`.
+priv fn quota_push(mut rows: UsageRows, id: str, created_ms: i64, data: str) -> bool {
+    rows.push_message(id, created_ms, created_ms, data)
+}
+
+/// The fixed OpenCode catalog the Python golden generator hands the guard.
+priv fn catalog_text() -> str {
+    r#"{"data":[{"id":"deepseek-v4.1-flash-free","limit":{"context":200000,"output":8192},"cost":{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}},"cache":{"read":0,"write":0}}}]}"#
+}
+
+/// The rows of one committed fixture. The quota card cannot open SQLite, so the
+/// small fixtures are reproduced here; `tests/golden/fixtures/*.db` stay authoritative.
+priv fn fixture_rows(db: str) -> UsageRows {
+    let rows = UsageRows.new()
+    if std.text.ends_with(db, "free-limit.db") {
+        assert quota_push(mut rows, "free-s1", 1797343200000, r#"{"model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}, "tokens": {"input": 1000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0, "finish": "stop"}"#)
+        assert quota_push(mut rows, "free-s2", 1797346800000, r#"{"model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}, "tokens": {"input": 2000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0, "finish": "stop"}"#)
+        assert quota_push(mut rows, "free-e1", 1797348600000, r#"{"model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}, "error": {"message": "Free usage limit reached", "retryAfterMs": 86400000}}"#)
+        assert quota_push(mut rows, "free-e2", 1797359400000, r#"{"model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}, "error": {"message": "Free usage limit reached", "retryAfterMs": 1800000}}"#)
+        assert quota_push(mut rows, "free-s4", 1797360000000, r#"{"model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}, "tokens": {"input": 700, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0, "finish": "error"}"#)
+        assert quota_push(mut rows, "free-s3", 1797360600000, r#"{"model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}, "tokens": {"input": 500, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0, "finish": "stop"}"#)
+    } else if std.text.ends_with(db, "rolling.db") {
+        assert quota_push(mut rows, "row-1797341400000", 1797341400000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": {"input": 3000, "output": 400, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+        assert quota_push(mut rows, "row-1797346800000", 1797346800000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": {"input": 9000, "output": 1100, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+        assert quota_push(mut rows, "row-1797352200000", 1797352200000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": {"input": 2200, "output": 300, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+        assert quota_push(mut rows, "row-1797357600000", 1797357600000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": {"input": 4000, "output": 500, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+        assert quota_push(mut rows, "row-1797360300000", 1797360300000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": {"input": 1200, "output": 150, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+    } else if std.text.ends_with(db, "opendesign.db") {
+        assert quota_push(mut rows, "row-1797001200000", 1797001200000, r#"{"model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash-eco"}, "tokens": {"input": 800, "output": 100, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0.004}"#)
+        assert quota_push(mut rows, "row-1797253200000", 1797253200000, r#"{"model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash-eco"}, "tokens": {"input": 5000, "output": 900, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0.0}"#)
+        assert quota_push(mut rows, "row-1797357600000", 1797357600000, r#"{"model": {"providerID": "opendesign", "id": "deepseek-v4.1-flash-eco"}, "tokens": {"input": 1000, "output": 200, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0.02}"#)
+    } else if std.text.ends_with(db, "kimi.db") {
+        assert quota_push(mut rows, "row-1795921200000", 1795921200000, r#"{"model": {"providerID": "opencode-go", "id": "kimi-k3.1-pro"}, "tokens": {"input": 5000, "output": 1000, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+        assert quota_push(mut rows, "row-1797181200000", 1797181200000, r#"{"model": {"providerID": "opencode-go", "id": "kimi-k3.1-pro"}, "tokens": {"input": 20000, "output": 9000, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+        assert quota_push(mut rows, "row-1797354000000", 1797354000000, r#"{"model": {"providerID": "opencode-go", "id": "kimi-k3.1-pro"}, "tokens": {"input": 10000, "output": 4000, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0}"#)
+    } else if std.text.ends_with(db, "malformed.db") {
+        assert quota_push(mut rows, "no-cache", 1797350400000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": {"input": 100, "output": 20}}"#)
+        assert quota_push(mut rows, "bad-tokens", 1797354000000, r#"{"model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "tokens": "not-a-dict"}"#)
+        assert !quota_push(mut rows, "bad-json", 1797357600000, "{not json")
+    } else {
+        assert std.text.ends_with(db, "empty.db")
+    }
+    rows.sort()
+    rows
+}
+
+/// Python `datetime.fromtimestamp(at).timestamp()`, the instant a golden case records.
+priv fn quota_now(at: str) -> f64 needs { std.test.Asserts } {
+    let stamp = parse_ts(.Some(at.clone()))
+    if stamp is .None { std.test.fail_msg("golden case `at` is not a timestamp: $at") }
+    stamp ?? 0.0
+}
+
+priv fn flash_value(flash: FreeFlash) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(std.json.encode(flash))?
+}
+
+priv fn quota_check(id: str, name: str, got: std.json.Value, want: std.json.Value) -> str {
+    burngolden.json_diff(got, want) ?? ""
+}
+
+test "golden_state_cases_match_python" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28
+        let catalog = catalog_text()
+        for case in cases {
+            let id = burngolden.text(case, "id")
+            let db = case.get("inputs")?.get("opencode")?.get("db_path")?.as_str() ?? ""
+            if db.is_empty() { std.test.fail_msg("$id: inputs.opencode.db_path is not a string") }
+            let now = quota_now(burngolden.text(case, "at"))
+            let quota = detect_free_quota_from_rows(now, fixture_rows(db))
+            let guard = free_flash_guard(now, "", .None, .Ok(catalog.clone()), quota)
+            let got = flash_value(guard.flash)?
+            let want = case.get("free_flash") ?? .Null
+            let at = quota_check(id, "free_flash", got, want)
+            if !at.is_empty() { std.test.fail_msg("$id: free_flash differs at $at") }
+            assert guard.store is .Some
+        }
+    }
+}
+
+test "cache_ttl_and_stale_fallback" {
+    provide { std.sys.Host } {
+        let now: f64 = 1_797_000_000.0
+        let catalog = catalog_text()
+        let status: std.json.Value = std.json.Value.parse(r#"{"enabled":true,"reason":"free Flash catalog entry is zero-cost","limits":{"context":200000,"output":8192,"rate_limit":null,"promo":"limited-time promo; daily free quota resets when the service retry window ends; no published rate cap"}}"#)?
+        let cache = std.json.object()
+        cache.push("checked_at", std.json.Value.from_f64(now))
+        cache.push("status", status)
+        let cached = cache.finish()
+
+        assert catalog_due(now, "", .None)
+        let fresh = free_flash_guard(now + 3600.0, "", .Some(cached.clone()), .Err("offline"), detect_free_quota_from_rows(now + 3600.0, UsageRows.new()))
+        assert fresh.flash.source == "cache"
+        assert fresh.flash.reason == .Some("free Flash catalog entry is zero-cost")
+        assert fresh.store is .None
+        assert !catalog_due(now + 3600.0, "", .Some(cached.clone()))
+
+        let live = free_flash_guard(now, "", .None, .Ok(catalog.clone()), detect_free_quota_from_rows(now, UsageRows.new()))
+        assert live.flash.source == "live"
+        let store = live.store ?? .Null
+        assert match store.get_view("checked_at") { .Some(v) => (v.as_f64() ?? -1.0) == now, .None => false }
+        assert match store.get_view("status") { .Some(v) => v.is_object(), .None => false }
+
+        let stale = free_flash_guard(now + 6.0 * 3600.0 + 1.0, "", .Some(cached.clone()), .Err("offline"), detect_free_quota_from_rows(now + 6.0 * 3600.0 + 1.0, UsageRows.new()))
+        assert stale.flash.source == "stale-cache"
+        let reason = stale.flash.reason ?? ""
+        assert std.text.ends_with(reason, "(stale cache; probe failed: offline)")
+        assert catalog_due(now + 6.0 * 3600.0 + 1.0, "", .Some(cached))
+
+        let off = free_flash_guard(now, "OFF", .None, .Ok(catalog.clone()), detect_free_quota_from_rows(now, UsageRows.new()))
+        assert !off.flash.enabled
+        assert off.flash.source == "override"
+        assert catalog_due(now, "off", .None) == false
+        assert catalog_due(now, "on", .None) == false
+    }
+}
+
+test "cached_rows_reproduce_database_direct_quota" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28
+        let now: f64 = 1_797_361_200.0
+        for name in ["free-limit", "empty", "rolling", "opendesign", "kimi", "malformed"] {
+            let db = "fixtures/$name.db"
+            let id = "$name-cursor"
+            let want: std.json.Value = .Null
+            let at = ""
+            let found = false
+            for case in cases {
+                if burngolden.text(case, "id") == id {
+                    want = case.get("free_flash")?.get("quota")?.clone()
+                    at = burngolden.text(case, "at")
+                    found = true
+                }
+            }
+            assert found
+            let now = quota_now(at)
+            let quota = detect_free_quota_from_rows(now, fixture_rows(db))
+            let got: std.json.Value = std.json.Value.parse(std.json.encode(quota))?
+            let where = quota_check(id, "quota", got, want)
+            if !where.is_empty() { std.test.fail_msg("$id: quota differs at $where") }
+        }
+    }
+}
+
+test "unreadable_db_assumes_free" {
+    let now: f64 = 1_797_000_000.0
+    let quota = detect_free_quota_unreadable(now, "OperationalError")
+    assert !quota.checked
+    assert std.text.starts_with(quota.reason, "OpenCode session DB unreadable (OperationalError)")
+    assert std.text.ends_with(quota.reason, "); assuming free quota available")
+    let guard = free_flash_guard(now, "", .None, .Ok(catalog_text()), quota)
+    assert guard.flash.enabled
+    let reported = guard.flash.quota ?? detect_free_quota_unreadable(now, "")
+    assert !reported.checked
+    assert std.text.starts_with(reported.reason, "OpenCode session DB unreadable (")
+    assert std.text.ends_with(reported.reason, "); assuming free quota available")
+}
+
+test "probe failure with no cache assumes free" {
+    let now: f64 = 1_797_000_000.0
+    let guard = free_flash_guard(now, "", .None, .Err("offline"), detect_free_quota_from_rows(now, UsageRows.new()))
+    assert guard.flash.enabled
+    assert guard.flash.source == "probe-failed"
+    assert guard.flash.reason == .Some("catalog probe failed with no cache: offline; assuming free")
+    assert guard.store is .None
+    let limits = guard.flash.limits ?? FlashLimits { context: .None, output: .None, rate_limit: .None, promo: "" }
+    assert limits.context is .None
+    assert limits.output is .None
+}
