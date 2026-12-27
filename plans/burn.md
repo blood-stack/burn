@@ -256,7 +256,7 @@ merged. The order meets every "Needs" and puts the two largest ports (`build`, `
 | 5. App | `paint`, `watch`, `main` | 19 CLI cases, no flash |
 
 - [x] `width` (`167d9a1`)
-- [ ] Stage 1
+- [x] Stage 1 — all 28 golden states match (`pace`, `usage`, `quota`, `bench`, `build`)
 - [ ] Stage 2
 - [ ] Stage 3
 - [ ] Stage 4
