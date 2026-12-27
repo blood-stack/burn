@@ -1,6 +1,6 @@
 # burn: Blood rewrite of quotarev
 
-Status: approved 2026-12-26. `bootstrap`, `sqlite-gate` and `stubs` are done. Next: worker cards, `width` first.
+Status: approved 2026-12-26. `bootstrap`, `sqlite-gate` and `stubs` are done; `width` is merged. Paused 2026-12-26 for approval of the one-worker schedule. Next: `pace`.
 
 ## Context
 
@@ -46,7 +46,7 @@ golden cases, and never writes outside `~/.cache/burn`.
 | `--width` | Not added. The draft listed it, but neither `quotarev` nor `ai-pace` has it; `COLUMNS` already overrides width |
 | Cut | `--apply --yes --revert --history --export-history --route-opencode --sync-if-due`, live reload. Each exits 2 as an unknown flag |
 | Program name in output | `burn`. CLI golden tests replace `ai-pace:` and the usage block before comparing; all other bytes must match |
-| Worker model | `opendesign/deepseek-v4.1-flash-eco`, at most 3 at once (this machine was at load 50) |
+| Worker model | `opendesign/deepseek-v4.1-flash-eco`, one at a time (`orch-eco 1`) |
 | GitHub repo, push, install | **Ask user** before each. `Kevin-Mok/burn` returned 404, so the name looks free |
 
 ## Prior art
@@ -241,6 +241,36 @@ Extra rules by card:
 Shards: branch `burn-<card>`, worktree `.worktrees/burn-<card>` (made by `scripts/card`). A card starts when
 everything in "Needs" is merged. `scripts/merge-card` reruns the done-check; the orchestrator reads each diff.
 Two failed attempts on one card: the orchestrator takes it over.
+
+### Schedule: one worker (`orch-eco 1`)
+
+One card runs at a time, each in a fresh `scripts/card` process. The next starts only after the previous one is
+merged. The order meets every "Needs" and puts the two largest ports (`build`, `cards`) early.
+
+| Stage | Cards, in order | Proves |
+|---|---|---|
+| 1. State | `pace`, `usage`, `quota`, `bench`, `build` | All 28 Python states match |
+| 2. Screens | `text`, `style`, `wrap`, `rows`, `bench-render`, `cards`, `wide` | All 952 rendered frames match byte for byte |
+| 3. Output | `context`, `dumps`, `tween` | Agent text and JSON match; easing works |
+| 4. Data | `args`, `paths`, `term`, `db`, `claude-parse`, `claude-cache`, `cache`, `snapshot` | Real files and database, warm cache |
+| 5. App | `paint`, `watch`, `main` | 19 CLI cases, no flash |
+
+- [x] `width` (`167d9a1`)
+- [ ] Stage 1
+- [ ] Stage 2
+- [ ] Stage 3
+- [ ] Stage 4
+- [ ] Stage 5
+
+For each card, the orchestrator:
+1. runs `scripts/card CARD` in the background;
+2. reads the whole diff against the Rust source, looking for weakened tests and missing case counts;
+3. runs `scripts/merge-card CARD FILE MIN`, which repeats the done-check and then the full tests on `main`;
+4. on failure, retries once with `scripts/card CARD --retry-note "TEXT"`; after a second failure, takes the card over
+   while no worker is running.
+
+While a worker runs, the orchestrator writes only `scripts/burn-bench` and the README, never a card's file.
+At the end of each stage it ticks the box above and reports. Three cards failing for the same reason stops the run.
 
 ## Closing cards (orchestrator)
 
