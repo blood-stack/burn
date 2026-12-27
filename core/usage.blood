@@ -7,36 +7,523 @@ pub const KIMI_RATES: Rates = Rates { input: 2.00, cache_read: 0.20, cache_write
 
 pub const MINIMAX_RATES: Rates = Rates { input: 0.80, cache_read: 0.05, cache_write: 0.80, output: 3.10 }
 
-pub fn token_cost(tokens: Tokens, rates: Rates) -> f64 { unported() }
+priv const DAY_SECONDS: f64 = 86400.0
 
-pub fn total_tokens(tokens: Tokens) -> i64 { unported() }
+pub fn token_cost(tokens: Tokens, rates: Rates) -> f64 {
+    (tokens.input.to_f64() * rates.input
+        + tokens.cache_read.to_f64() * rates.cache_read
+        + tokens.cache_write.to_f64() * rates.cache_write
+        + (tokens.output + tokens.reasoning).to_f64() * rates.output) / 1000000.0
+}
 
-pub fn round_6(value: f64) -> f64 { unported() }
+pub fn total_tokens(tokens: Tokens) -> i64 {
+    tokens.input + tokens.cache_read + tokens.cache_write + tokens.output + tokens.reasoning
+}
 
-pub fn model_id(data: std.json.Value) -> str { unported() }
+pub fn round_6(value: f64) -> f64 { py_round(value, 6u64) }
 
-pub fn model_key(model: str) -> Option<str> { unported() }
+/// The string member `key` of an object, or `fallback`.
+priv fn member_string(v: view std.json.Value, key: str, fallback: str) -> str {
+    let found = v.get_view(key) ?? return fallback.clone()
+    match found {
+        .Str { value } => value.clone(),
+        _ => fallback.clone(),
+    }
+}
 
-pub fn raw_db_cost(data: std.json.Value) -> f64 { unported() }
+pub fn model_id(data: std.json.Value) -> str {
+    let model = data.get_view("model") ?? return "?/?"
+    if !model.is_object() { return "?/?" }
+    let provider = member_string(model, "providerID", "?")
+    let id = member_string(model, "id", "?")
+    let out: str = provider
+    out.push("/")
+    out.push(id)
+    out
+}
 
-pub fn UsageRows.new() -> UsageRows { unported() }
+pub fn model_key(model: str) -> Option<str> {
+    let bytes: [u8] = model
+    let slash = std.bytes.find_byte(bytes, 0u64, bytes.len(), '/')
+    if slash >= bytes.len() { return .None }
+    if valid_model_part(bytes[0u64..slash]) && valid_model_part(bytes[slash + 1u64..bytes.len()]) {
+        .Some(model.clone())
+    } else {
+        .None
+    }
+}
+
+/// One half of Python's `MODEL_ID_RE` character rule.
+priv fn valid_model_part(part: [u8]) -> bool {
+    if part.len() == 0 { return false }
+    if !ascii_alnum(part[0]) { return false }
+    let i: u64 = 1u64
+    while i < part.len() {
+        let c = part[i]
+        if !(ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ascii_alnum(c: u8) -> bool {
+    std.text.is_ascii_digit(c) || std.text.is_ascii_alpha(c)
+}
+
+/// Python `float(value or 0)` for the value types rows carry.
+priv fn numberish(v: view std.json.Value) -> Option<f64> {
+    match v {
+        .Number { .. } => v.as_f64(),
+        .Str { value } => parse_float_text(value),
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+priv fn parse_float_text(s: str) -> Option<f64> {
+    let text = std.text.trim(s)
+    if (try { std.num.parse_f64(text)? }) is .Ok(v) { .Some(v) } else { .None }
+}
+
+pub fn raw_db_cost(data: std.json.Value) -> f64 {
+    if data.get_view("cost") is .Some(cost) { return numberish(cost) ?? 0.0 }
+    if data.get_view("tokens") is .Some(tokens) {
+        if tokens.is_object() {
+            if tokens.get_view("cost") is .Some(cost) { return numberish(cost) ?? 0.0 }
+        }
+    }
+    0.0
+}
+
+/// Python `int(value or 0)` for the value types rows carry.
+priv fn intish(v: view std.json.Value) -> Option<i64> {
+    match v {
+        .Number { .. } => {
+            if v.as_i64() is .Some(n) { return .Some(n) }
+            if v.as_f64() is .Some(f) { return .Some(f.to_i64()) }
+            .None
+        }
+        .Str { value } => parse_int_text(value),
+        .Bool { value } => .Some(if value { 1i64 } else { 0i64 }),
+        _ => .None,
+    }
+}
+
+priv fn parse_int_text(s: str) -> Option<i64> {
+    let text = std.text.trim(s)
+    let whole: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if whole is .Some(v) { return .Some(v) }
+    if (try { std.num.parse_f64(text)? }) is .Ok(v) { return .Some(v.to_i64()) }
+    .None
+}
+
+priv fn int_or_zero(value: Option<view std.json.Value>) -> Option<i64> {
+    match value {
+        .None => .Some(0i64),
+        .Some(v) => match v {
+            .Null => .Some(0i64),
+            .Str { value } => if value.len() == 0 { .Some(0i64) } else { intish(v) },
+            _ => intish(v),
+        },
+    }
+}
+
+priv fn zero_tokens() -> Tokens {
+    Tokens { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }
+}
+
+priv fn add_tokens(left: Tokens, right: Tokens) -> Tokens {
+    Tokens {
+        input: left.input + right.input,
+        cache_read: left.cache_read + right.cache_read,
+        cache_write: left.cache_write + right.cache_write,
+        output: left.output + right.output,
+        reasoning: left.reasoning + right.reasoning,
+    }
+}
+
+/// A row with zero tokens when it carries no `tokens` object, else its counters.
+/// A `tokens` object whose counters do not parse drops the row, like Python's `int()`.
+priv fn tokens_from_data(data: view std.json.Value) -> Option<Tokens> {
+    let tokens = data.get_view("tokens") ?? return .None
+    if !tokens.is_object() { return .None }
+    let cache: Option<view std.json.Value> = match tokens.get_view("cache") {
+        .Some(v) => if v.is_object() { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let input = int_or_zero(tokens.get_view("input")) ?? return .None
+    let output = int_or_zero(tokens.get_view("output")) ?? return .None
+    let reasoning = int_or_zero(tokens.get_view("reasoning")) ?? return .None
+    let cache_read = match cache {
+        .Some(v) => int_or_zero(v.get_view("read")) ?? return .None,
+        .None => 0i64,
+    }
+    let cache_write = match cache {
+        .Some(v) => int_or_zero(v.get_view("write")) ?? return .None,
+        .None => 0i64,
+    }
+    .Some(Tokens {
+        input,
+        cache_read,
+        cache_write,
+        output,
+        reasoning,
+    })
+}
+
+/// One ASCII case-insensitive substring test, like SQLite's `LIKE`.
+priv fn contains_fold(text: str, needle: str) -> bool {
+    try {
+        let _ = std.text.find_fold_from(text, needle, 0u64)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn raw_flags(text: str) -> RawFlags {
+    RawFlags {
+        free_usage_limit: contains_fold(text, "free usage limit"),
+        free_limit: contains_fold(text, "freelimit"),
+        free_usage_limit_marker: contains_fold(text, "freeusagelimit"),
+        kimi_k3_1_pro: contains_fold(text, "kimi-k3.1-pro"),
+        deepseek_v4_1_flash: contains_fold(text, "deepseek-v4.1-flash"),
+        opendesign: contains_fold(text, "opendesign"),
+        deepseek_v4_1_flash_free: contains_fold(text, "deepseek-v4.1-flash-free"),
+    }
+}
+
+priv fn empty_span() -> Span { Span { at: 0u32, len: 0u32 } }
+
+/// Appends `bytes` to the arena and returns the span they occupy.
+priv fn append(mut arena: std.bytes.Bytes, bytes: [u8]) -> Span {
+    let at = arena.len()
+    arena.push_bytes(bytes)
+    Span { at: at.to_u32(), len: bytes.len().to_u32() }
+}
+
+/// The index of `model` in the table, appending it when new.
+priv fn add_model(mut rows: UsageRows, model: str) -> u32 {
+    let i: u64 = 0u64
+    while i < rows.models.len() {
+        if rows.models[i] == model { return i.to_u32() }
+        i = i + 1u64
+    }
+    let at = rows.models.len()
+    rows.models.push(model.clone())
+    at.to_u32()
+}
+
+pub fn UsageRows.new() -> UsageRows {
+    UsageRows {
+        rows: [],
+        models: [],
+        arena: std.bytes.Bytes.new(),
+    }
+}
 
 /// Parses `data` and appends the row. Returns false when Python's loaders would drop it.
-pub fn UsageRows.push_message(mut rows: UsageRows, id: [u8], created_ms: i64, updated_ms: i64, data: [u8]) -> bool { unported() }
+pub fn UsageRows.push_message(mut rows: UsageRows, id: [u8], created_ms: i64, updated_ms: i64, data: [u8]) -> bool {
+    let parsed = if (try { std.json.Value.parse_bytes(data)? }) is .Ok(v) { v } else { return false }
+    if !parsed.is_object() { return false }
+    let tokens_present = match parsed.get_view("tokens") {
+        .Some(v) => v.is_object(),
+        .None => false,
+    }
+    let tokens = if tokens_present {
+        tokens_from_data(parsed) ?? return false
+    } else {
+        zero_tokens()
+    }
+    let text = if (try { std.text.from_utf8_slice(data)? }) is .Ok(s) { s } else { return false }
+    let model = add_model(mut rows, model_id(parsed))
+    let id_span = append(mut rows.arena, id)
+    let finish = match parsed.get_view("finish") {
+        .Some(v) => match v {
+            .Str { value } => append(mut rows.arena, value.clone()),
+            _ => empty_span(),
+        },
+        .None => empty_span(),
+    }
+    let error = match parsed.get_view("error") {
+        .Some(v) => append(mut rows.arena, std.json.Value.encode(v.clone())),
+        .None => empty_span(),
+    }
+    rows.rows.push(UsageRow {
+        id: id_span,
+        created_ms,
+        updated_ms,
+        model,
+        tokens,
+        tokens_present,
+        cost: raw_db_cost(parsed),
+        finish,
+        error,
+        raw_flags: raw_flags(text),
+    })
+    true
+}
 
 /// Stable sort by `created_ms`. Call once after a batch of `push_message`.
-pub fn UsageRows.sort(mut rows: UsageRows) { unported() }
+pub fn UsageRows.sort(mut rows: UsageRows) {
+    rows.rows.sort_by(|a: UsageRow, b: UsageRow| -> std.Ordering { a.created_ms.cmp(b.created_ms) })
+}
 
 /// The bytes of `span`.
-pub fn UsageRows.text(rows: UsageRows, span: Span) -> [u8] from { rows } { unported() }
+pub fn UsageRows.text(rows: UsageRows, span: Span) -> [u8] from { rows } {
+    rows.arena.view_range(span.at.to_u64(), span.at.to_u64() + span.len.to_u64())
+}
 
 /// The model name of `row`.
-pub fn UsageRows.model(rows: UsageRows, row: UsageRow) -> str { unported() }
+pub fn UsageRows.model(rows: UsageRows, row: UsageRow) -> str {
+    rows.models[row.model.to_u64()].clone()
+}
 
-pub fn workload_from_rows(now: f64, rows: UsageRows, db_label: str) -> Workload { unported() }
+/// Python `_finish_spend` over accumulated tokens and database costs.
+@derive(Copy)
+priv struct SpendAcc {
+    tokens: Tokens,
+    steps: i64,
+    db_cost: f64,
+}
 
-pub fn kimi_all_time_from_map(map: Map<str, KimiEntry>) -> Spend { unported() }
+priv fn SpendAcc.new() -> SpendAcc {
+    SpendAcc { tokens: zero_tokens(), steps: 0i64, db_cost: 0.0 }
+}
 
-pub fn go_flash_spend_from_rows(now: f64, rows: UsageRows, db_label: str) -> GoFlashUsage { unported() }
+priv fn SpendAcc.add(acc: SpendAcc, tokens: Tokens, cost: f64) -> SpendAcc {
+    SpendAcc {
+        tokens: add_tokens(acc.tokens, tokens),
+        steps: acc.steps + 1i64,
+        db_cost: acc.db_cost + cost,
+    }
+}
 
-pub fn opendesign_spend_from_rows(now: f64, rows: UsageRows, db_label: str) -> OpenDesignUsage { unported() }
+priv fn SpendAcc.finish(acc: SpendAcc, rates: Rates) -> Spend {
+    Spend {
+        tokens: acc.tokens,
+        steps: acc.steps,
+        db_cost: acc.db_cost,
+        total_tokens: total_tokens(acc.tokens),
+        cost_usd: token_cost(acc.tokens, rates),
+    }
+}
+
+/// One `24h` or `3d` bucket of Python `acc`.
+priv struct WindowAcc {
+    tokens: Tokens,
+    steps: i64,
+    models: Map<str, i64>,
+}
+
+priv fn WindowAcc.new() -> WindowAcc {
+    WindowAcc { tokens: zero_tokens(), steps: 0i64, models: std.Map.new<str, i64>() }
+}
+
+priv fn WindowAcc.add(mut acc: WindowAcc, row: UsageRow, model: str) {
+    acc.tokens = add_tokens(acc.tokens, row.tokens)
+    acc.steps = acc.steps + 1i64
+    let count = acc.models.get_str(model) ?? 0i64
+    let _ = acc.models.put(model.clone(), count + 1i64)
+}
+
+priv fn WindowAcc.finish(acc: WindowAcc) -> UsageWindow {
+    UsageWindow {
+        tokens: acc.tokens,
+        steps: acc.steps,
+        models: acc.models.clone(),
+        total_tokens: total_tokens(acc.tokens),
+        kimi_cost_usd: token_cost(acc.tokens, KIMI_RATES),
+        minimax_cost_usd: token_cost(acc.tokens, MINIMAX_RATES),
+        deepseek_cost_usd: token_cost(acc.tokens, DEEPSEEK_FLASH_RATES),
+        hybrid_cost_usd: .None,
+        hybrid_modeled: .None,
+        hybrid_day_tokens: .None,
+        hybrid_night_tokens: .None,
+    }
+}
+
+/// Toronto's modern daylight rule: second Sunday in March through the first
+/// Sunday in November. The clock hour only needs the standard/daylight split.
+priv fn toronto_offset_hours(created_ms: i64) -> i64 {
+    let day = floor_div(created_ms, 86400000i64)
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return -5i64 }
+    let date = std.time.civil_from_days(day)
+    let iso = std.time.format_date(date)
+    let parsed_year: Option<i32> = try { .Some(std.num.parse_i32(iso[0u64..4u64])?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let year = if parsed_year is .Some(y) { y } else { return -5i64 }
+    let march_one = if (try { std.time.date(year, std.time.Month(3u8), std.time.Day(1u8))? }) is .Ok(d) { d } else { return -5i64 }
+    let november_one = if (try { std.time.date(year, std.time.Month(11u8), std.time.Day(1u8))? }) is .Ok(d) { d } else { return -5i64 }
+    let start_day = std.time.days_from_civil(march_one) + days_until_sunday(std.time.weekday(march_one)) + 7i64
+    let end_day = std.time.days_from_civil(november_one) + days_until_sunday(std.time.weekday(november_one))
+    let start_ms = start_day * 86400000i64 + 7i64 * 3600000i64
+    let end_ms = end_day * 86400000i64 + 6i64 * 3600000i64
+    if created_ms >= start_ms && created_ms < end_ms { -4i64 } else { -5i64 }
+}
+
+priv fn days_until_sunday(w: std.time.Weekday) -> i64 {
+    match w {
+        .Mon => 6i64,
+        .Tue => 5i64,
+        .Wed => 4i64,
+        .Thu => 3i64,
+        .Fri => 2i64,
+        .Sat => 1i64,
+        .Sun => 0i64,
+    }
+}
+
+/// True when the row falls in the Toronto overnight window: 20:00 or later, or before 08:00.
+priv fn overnight(created_ms: i64) -> bool {
+    let utc_hour = floor_mod(floor_div(created_ms, 3600000i64), 24i64)
+    let local_hour = floor_mod(utc_hour + toronto_offset_hours(created_ms), 24i64)
+    !(local_hour >= 8i64 && local_hour < 20i64)
+}
+
+pub fn workload_from_rows(now: f64, rows: UsageRows, db_label: str) -> Workload {
+    let since_3d = ((now - 3.0 * DAY_SECONDS) * 1000.0).to_i64()
+    let since_24h = ((now - DAY_SECONDS) * 1000.0).to_i64()
+    let acc_24h = WindowAcc.new()
+    let acc_3d = WindowAcc.new()
+    let hybrid_day = zero_tokens()
+    let hybrid_night = zero_tokens()
+    let rolling: Map<str, SpendAcc> = std.Map.new<str, SpendAcc>()
+    rolling.insert(KIMI_MODEL.clone(), SpendAcc.new())
+    rolling.insert(MINIMAX_M4.clone(), SpendAcc.new())
+
+    for row in rows.rows {
+        if !row.tokens_present { continue }
+        let model = rows.models[row.model.to_u64()].clone()
+        if row.created_ms > since_3d {
+            WindowAcc.add(mut acc_3d, row, model)
+            if overnight(row.created_ms) {
+                hybrid_night = add_tokens(hybrid_night, row.tokens)
+            } else {
+                hybrid_day = add_tokens(hybrid_day, row.tokens)
+            }
+        }
+        if row.created_ms > since_24h {
+            WindowAcc.add(mut acc_24h, row, model)
+            if rolling.contains_str(model) {
+                let spend = rolling.get_str(model) ?? SpendAcc.new()
+                rolling.put(model, SpendAcc.add(spend, row.tokens, row.cost))
+            }
+        }
+    }
+
+    let windows: Map<str, UsageWindow> = std.Map.new<str, UsageWindow>()
+    windows.insert("24h", acc_24h.finish())
+    let total_3d = total_tokens(acc_3d.tokens)
+    let day_tokens = total_tokens(hybrid_day)
+    let night_tokens = total_tokens(hybrid_night)
+    let hybrid_modeled = total_3d != 0i64 && night_tokens == 0i64
+    let window_3d = acc_3d.finish()
+    let hybrid_cost = if hybrid_modeled {
+        0.30 * window_3d.minimax_cost_usd + 0.70 * window_3d.deepseek_cost_usd
+    } else {
+        token_cost(hybrid_day, MINIMAX_RATES) + token_cost(hybrid_night, DEEPSEEK_FLASH_RATES)
+    }
+    window_3d.hybrid_cost_usd = .Some(hybrid_cost)
+    window_3d.hybrid_modeled = .Some(hybrid_modeled)
+    window_3d.hybrid_day_tokens = .Some(day_tokens)
+    window_3d.hybrid_night_tokens = .Some(night_tokens)
+    windows.insert("3d", window_3d)
+
+    let model_spend: Map<str, Spend> = std.Map.new<str, Spend>()
+    for model in rolling.keys() {
+        let spend = rolling.get_str(model) ?? SpendAcc.new()
+        let rates = if model == KIMI_MODEL { KIMI_RATES } else { MINIMAX_RATES }
+        model_spend.put(model.clone(), SpendAcc.finish(spend, rates))
+    }
+
+    Workload {
+        db_path: db_label.clone(),
+        available: true,
+        windows,
+        model_spend_24h: model_spend,
+        kimi_spend: .Some(kimi_spend_from_rows(rows)),
+        error: .None,
+    }
+}
+
+pub fn kimi_all_time_from_map(map: Map<str, KimiEntry>) -> Spend {
+    let tokens = zero_tokens()
+    let db_cost = 0.0
+    for entry in map.values_view() {
+        tokens = add_tokens(tokens, entry.tokens)
+        db_cost = db_cost + entry.db_cost
+    }
+    Spend {
+        cost_usd: token_cost(tokens, KIMI_RATES),
+        total_tokens: total_tokens(tokens),
+        steps: map.len().to_i64(),
+        db_cost,
+        tokens,
+    }
+}
+
+/// The all-time Kimi total over rows; only Kimi-flagged rows of the Kimi model count.
+priv fn kimi_spend_from_rows(rows: UsageRows) -> Spend {
+    let acc = SpendAcc.new()
+    for row in rows.rows {
+        if !row.tokens_present { continue }
+        if !row.raw_flags.kimi_k3_1_pro || rows.models[row.model.to_u64()] != KIMI_MODEL { continue }
+        acc = SpendAcc.add(acc, row.tokens, row.cost)
+    }
+    SpendAcc.finish(acc, KIMI_RATES)
+}
+
+pub fn go_flash_spend_from_rows(now: f64, rows: UsageRows, db_label: str) -> GoFlashUsage {
+    let result = GoFlashUsage { available: false, events: [], error: .None }
+    if db_label.is_empty() {
+        result.error = .Some("opencode.db not found")
+        return result
+    }
+    let since_ms = ((now - 32.0 * DAY_SECONDS) * 1000.0).to_i64()
+    for row in rows.rows {
+        if row.created_ms <= since_ms { continue }
+        if !row.tokens_present { continue }
+        if !row.raw_flags.deepseek_v4_1_flash { continue }
+        let model = rows.models[row.model.to_u64()]
+        let .Some(key) = model_key(model) else { continue }
+        if key != GO_FLASH { continue }
+        let cost = token_cost(row.tokens, DEEPSEEK_FLASH_RATES)
+        if cost > 0.0 {
+            result.events.push(Event { ts: row.created_ms.to_f64() / 1000.0, cost })
+        }
+    }
+    result.available = true
+    result
+}
+
+pub fn opendesign_spend_from_rows(now: f64, rows: UsageRows, db_label: str) -> OpenDesignUsage {
+    let result = OpenDesignUsage { available: false, events: [], spend_7d: 0.0, spend_7d_usd: 0.0, error: .None }
+    if db_label.is_empty() {
+        result.error = .Some("opencode.db not found")
+        return result
+    }
+    let since_ms = ((now - 7.0 * DAY_SECONDS) * 1000.0).to_i64()
+    let spend = 0.0
+    for row in rows.rows {
+        if row.created_ms <= since_ms { continue }
+        if !row.raw_flags.opendesign { continue }
+        let model = rows.models[row.model.to_u64()]
+        let .Some(key) = model_key(model) else { continue }
+        if !std.text.starts_with(key, "opendesign/") { continue }
+        let cost = if row.cost <= 0.0 { token_cost(row.tokens, DEEPSEEK_FLASH_RATES) } else { row.cost }
+        if cost > 0.0 {
+            result.events.push(Event { ts: row.created_ms.to_f64() / 1000.0, cost })
+            spend = spend + cost
+        }
+    }
+    result.spend_7d = round_6(spend)
+    result.spend_7d_usd = result.spend_7d
+    result.available = true
+    result
+}

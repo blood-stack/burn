@@ -1,0 +1,243 @@
+/// Row parsing and the loader arithmetic of `usage.rs`, with no database.
+namespace burncore
+
+/// A row as the database would hand it to `read_rows`: same `id`, timestamps and `data`.
+priv fn push(mut rows: UsageRows, id: str, created_ms: i64, data: str) -> bool {
+    rows.push_message(id, created_ms, created_ms, data)
+}
+
+test "push_message parses model, tokens, cost, finish and error" {
+    let rows = UsageRows.new()
+    assert push(mut rows, "row-1", 1_700_000_000_000, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"},"tokens":{"input":1000,"output":20,"reasoning":3,"cache":{"read":40,"write":5}},"cost":0.0007482,"finish":"stop","error":{"message":"boom"}}"#)
+    assert rows.rows.len() == 1
+    let row = rows.rows[0]
+    assert row.tokens_present
+    assert row.tokens.input == 1000
+    assert row.tokens.cache_read == 40
+    assert row.tokens.cache_write == 5
+    assert row.tokens.output == 20
+    assert row.tokens.reasoning == 3
+    assert std.f64.abs(row.cost - 0.0007482) < 1e-12
+    assert UsageRows.model(rows, row) == "opencode-go/deepseek-v4.1-flash"
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, row.id)) == "row-1"
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, row.finish)) == "stop"
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, row.error)) == r#"{"message":"boom"}"#
+    assert row.created_ms == 1_700_000_000_000
+    assert row.updated_ms == 1_700_000_000_000
+}
+
+test "a row without a tokens object is kept as tokenless" {
+    let rows = UsageRows.new()
+    assert push(mut rows, "free-e1", 100, r#"{"model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free"},"finish":"error","error":null}"#)
+    assert rows.rows.len() == 1
+    let row = rows.rows[0]
+    assert !row.tokens_present
+    assert total_tokens(row.tokens) == 0
+    assert row.cost == 0.0
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, row.finish)) == "error"
+    // Python keeps the raw JSON text of `error`, so a null is the word `null`.
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, row.error)) == "null"
+}
+
+test "malformed json and non-object data are dropped" {
+    let rows = UsageRows.new()
+    assert !push(mut rows, "bad-json", 1, "{not json")
+    assert !push(mut rows, "not-object", 2, "[1, 2]")
+    // A non-object `tokens` is the same as no tokens object: kept, tokenless.
+    assert push(mut rows, "bad-tokens", 3, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"},"tokens":"not-a-dict"}"#)
+    assert push(mut rows, "good", 4, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"},"tokens":{}}"#)
+    assert rows.rows.len() == 2
+    let tokenless = rows.rows[0]
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, tokenless.id)) == "bad-tokens"
+    assert !tokenless.tokens_present
+    assert total_tokens(tokenless.tokens) == 0
+    let row = rows.rows[1]
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, row.id)) == "good"
+    assert row.tokens_present
+    assert total_tokens(row.tokens) == 0
+}
+
+test "tokens fields follow python int(value or 0)" {
+    let rows = UsageRows.new()
+    assert push(mut rows, "ints", 1, r#"{"tokens":{"input":"7","cache":{"read":"3.9","write":""},"output":2.9,"reasoning":true}}"#)
+    assert !push(mut rows, "bad-field", 2, r#"{"tokens":{"input":{},"output":0}}"#)
+    assert rows.rows.len() == 1
+    let row = rows.rows[0]
+    assert row.tokens.input == 7
+    assert row.tokens.cache_read == 3
+    assert row.tokens.cache_write == 0
+    assert row.tokens.output == 2
+    assert row.tokens.reasoning == 1
+}
+
+test "every like flag is an ascii case-insensitive substring" {
+    let cases: [str; 7] = [
+        r#"{"note":"FrEe UsAgE LiMiT"}"#,
+        r#"{"note":"FreeLimit"}"#,
+        r#"{"note":"FREEUSAGELIMIT"}"#,
+        r#"{"note":"Kimi-K3.1-Pro"}"#,
+        r#"{"note":"DEEPSEEK-V4.1-FLASH"}"#,
+        r#"{"note":"OpenDesign"}"#,
+        r#"{"note":"deepseek-v4.1-FLASH-FREE"}"#,
+    ]
+    let rows = UsageRows.new()
+    for i in 0..cases.len() {
+        assert push(mut rows, "flag", i.to_i64(), cases[i])
+    }
+    assert rows.rows.len() == 7
+    let checked: u64 = 0
+    // Each row carries exactly one marker; the last mirrors both flash flags.
+    let f0 = rows.rows[0].raw_flags
+    assert f0.free_usage_limit && !f0.free_limit && !f0.free_usage_limit_marker && !f0.kimi_k3_1_pro && !f0.deepseek_v4_1_flash && !f0.opendesign && !f0.deepseek_v4_1_flash_free
+    checked = checked + 1
+    let f1 = rows.rows[1].raw_flags
+    assert !f1.free_usage_limit && f1.free_limit && !f1.free_usage_limit_marker && !f1.kimi_k3_1_pro && !f1.deepseek_v4_1_flash && !f1.opendesign && !f1.deepseek_v4_1_flash_free
+    checked = checked + 1
+    let f2 = rows.rows[2].raw_flags
+    assert !f2.free_usage_limit && !f2.free_limit && f2.free_usage_limit_marker && !f2.kimi_k3_1_pro && !f2.deepseek_v4_1_flash && !f2.opendesign && !f2.deepseek_v4_1_flash_free
+    checked = checked + 1
+    let f3 = rows.rows[3].raw_flags
+    assert !f3.free_usage_limit && !f3.free_limit && !f3.free_usage_limit_marker && f3.kimi_k3_1_pro && !f3.deepseek_v4_1_flash && !f3.opendesign && !f3.deepseek_v4_1_flash_free
+    checked = checked + 1
+    let f4 = rows.rows[4].raw_flags
+    assert !f4.free_usage_limit && !f4.free_limit && !f4.free_usage_limit_marker && !f4.kimi_k3_1_pro && f4.deepseek_v4_1_flash && !f4.opendesign && !f4.deepseek_v4_1_flash_free
+    checked = checked + 1
+    let f5 = rows.rows[5].raw_flags
+    assert !f5.free_usage_limit && !f5.free_limit && !f5.free_usage_limit_marker && !f5.kimi_k3_1_pro && !f5.deepseek_v4_1_flash && f5.opendesign && !f5.deepseek_v4_1_flash_free
+    checked = checked + 1
+    let f6 = rows.rows[6].raw_flags
+    assert !f6.free_usage_limit && !f6.free_limit && !f6.free_usage_limit_marker && !f6.kimi_k3_1_pro && f6.deepseek_v4_1_flash && !f6.opendesign && f6.deepseek_v4_1_flash_free
+    checked = checked + 1
+    assert checked == 7
+}
+
+test "sort is stable by created_ms" {
+    let rows = UsageRows.new()
+    assert push(mut rows, "a", 3, r#"{"model":{"providerID":"p","id":"m"},"tokens":{}}"#)
+    assert push(mut rows, "b", 1, r#"{"model":{"providerID":"p","id":"m"},"tokens":{}}"#)
+    assert push(mut rows, "c", 2, r#"{"model":{"providerID":"p","id":"m"},"tokens":{}}"#)
+    assert push(mut rows, "d", 1, r#"{"model":{"providerID":"p","id":"m"},"tokens":{}}"#)
+    rows.sort()
+    assert rows.rows.len() == 4
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, rows.rows[0].id)) == "b"
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, rows.rows[1].id)) == "d"
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, rows.rows[2].id)) == "c"
+    assert std.text.from_utf8_lossy(UsageRows.text(rows, rows.rows[3].id)) == "a"
+}
+
+test "model_id and model_key follow python" {
+    let missing = std.json.Value.parse("{}")?
+    assert model_id(missing) == "?/?"
+    let odd = std.json.Value.parse(r#"{"model":7}"#)?
+    assert model_id(odd) == "?/?"
+    let provider_only = std.json.Value.parse(r#"{"model":{"providerID":"opendesign"}}"#)?
+    assert model_id(provider_only) == "opendesign/?"
+    let id_only = std.json.Value.parse(r#"{"model":{"id":"m"}}"#)?
+    assert model_id(id_only) == "?/m"
+
+    let valid = model_key("opencode-go/deepseek-v4.1-flash")
+    let .Some(key) = valid else { return }
+    assert key == "opencode-go/deepseek-v4.1-flash"
+    assert model_key("a/.b") is .None
+    assert model_key("/b") is .None
+    assert model_key("a/") is .None
+    assert model_key("a/b/c") is .None
+    assert match model_key("a-b/c_d") { .Some(_) => true, .None => false }
+}
+
+test "raw_db_cost prefers the top level cost" {
+    let cases: [str; 5] = [
+        r#"{"cost":1.5}"#,
+        r#"{"cost":"2.5"}"#,
+        r#"{"cost":true}"#,
+        r#"{"cost":null,"tokens":{"cost":0.25}}"#,
+        r#"{"tokens":{"cost":"0.5"}}"#,
+    ]
+    let want: [f64; 5] = [1.5, 2.5, 1.0, 0.0, 0.5]
+    let rows = UsageRows.new()
+    for i in 0..cases.len() {
+        assert push(mut rows, "cost", i.to_i64(), cases[i])
+    }
+    assert rows.rows.len() == 5
+    let checked: u64 = 0
+    for i in 0..5 {
+        assert std.f64.abs(rows.rows[i].cost - want[i]) < 1e-12
+        checked = checked + 1
+    }
+    assert checked == 5
+}
+
+test "go_flash_spend_from_rows filters like flag, model key and window" {
+    let now: f64 = 3_000_000.0
+    let rows = UsageRows.new()
+    assert push(mut rows, "fresh", 2_000_000_000, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"},"tokens":{"input":1000000,"output":0,"reasoning":0}}"#)
+    assert push(mut rows, "old", 200_000_000, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"},"tokens":{"input":1000000,"output":0,"reasoning":0}}"#)
+    assert push(mut rows, "free", 2_000_000_000, r#"{"model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free"},"tokens":{"input":1000000,"output":0,"reasoning":0}}"#)
+    assert push(mut rows, "tokenless", 2_000_000_000, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"}}"#)
+    let got = go_flash_spend_from_rows(now, rows, "opencode.db")
+    assert got.available
+    assert got.error is .None
+    assert got.events.len() == 1
+    assert std.f64.abs(got.events[0].ts - 2_000_000.0) < 1e-9
+    assert std.f64.abs(got.events[0].cost - 0.15) < 1e-12
+}
+
+test "opendesign_spend_from_rows falls back to list rate and rounds" {
+    let now: f64 = 3_000_000.0
+    let rows = UsageRows.new()
+    assert push(mut rows, "recorded", 2_500_000_000, r#"{"model":{"providerID":"opendesign","id":"deepseek-v4.1-flash-eco"},"tokens":{"input":1000,"output":0,"reasoning":0},"cost":0.02}"#)
+    assert push(mut rows, "fallback", 2_500_000_000, r#"{"model":{"providerID":"opendesign","id":"deepseek-v4.1-flash-eco"},"tokens":{"input":1000000,"output":0,"reasoning":0},"cost":0}"#)
+    assert push(mut rows, "old", 100_000_000, r#"{"model":{"providerID":"opendesign","id":"deepseek-v4.1-flash-eco"},"tokens":{"input":1000000,"output":0,"reasoning":0},"cost":0}"#)
+    let got = opendesign_spend_from_rows(now, rows, "opencode.db")
+    assert got.available
+    assert got.error is .None
+    assert got.events.len() == 2
+    assert std.f64.abs(got.spend_7d - 0.17) < 1e-12
+    assert std.f64.abs(got.spend_7d_usd - 0.17) < 1e-12
+}
+
+test "kimi_all_time_from_map sums tokens and recorded cost" {
+    let one = KimiEntry {
+        tokens: Tokens { input: 10, cache_read: 2, cache_write: 1, output: 3, reasoning: 4 },
+        db_cost: 0.5,
+    }
+    let two = KimiEntry {
+        tokens: Tokens { input: 20, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        db_cost: 0.25,
+    }
+    let map: Map<str, KimiEntry> = std.Map.new<str, KimiEntry>()
+    map.insert("a", one)
+    map.insert("b", two)
+    let spend = kimi_all_time_from_map(map)
+    assert spend.steps == 2
+    assert spend.tokens.input == 30
+    assert spend.tokens.cache_read == 2
+    assert spend.tokens.cache_write == 1
+    assert spend.tokens.output == 3
+    assert spend.tokens.reasoning == 4
+    assert spend.total_tokens == 40
+    assert std.f64.abs(spend.db_cost - 0.75) < 1e-12
+    assert std.f64.abs(spend.cost_usd - 0.0001324) < 1e-12
+}
+
+test "workload_from_rows builds windows and the toronto night split" {
+    // 2026-12-15T15:00:00Z is 10:00 in Toronto (day); 08:00Z the same day is 03:00 (night).
+    let now: f64 = 1797361200.0
+    let rows = UsageRows.new()
+    assert push(mut rows, "day", 1797354000000, r#"{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash"},"tokens":{"input":1000,"output":0,"reasoning":0},"cost":0}"#)
+    assert push(mut rows, "night", 1797334800000, r#"{"model":{"providerID":"opencode-go","id":"minimax-m4"},"tokens":{"input":2000,"output":0,"reasoning":0},"cost":0}"#)
+    let got = workload_from_rows(now, rows, "opencode.db")
+    assert got.available
+    assert got.error is .None
+    assert got.windows.len() == 2
+    let w24 = got.windows.get_str("24h")?
+    assert w24.steps == 2
+    assert w24.total_tokens == 3000
+    let w3 = got.windows.get_str("3d")?
+    assert w3.hybrid_modeled is .Some(false)
+    assert w3.hybrid_day_tokens is .Some(1000)
+    assert w3.hybrid_night_tokens is .Some(2000)
+    assert w3.tokens.input == 3000
+    assert got.model_spend_24h.len() == 2
+    assert match got.kimi_spend { .Some(_) => true, .None => false }
+}
