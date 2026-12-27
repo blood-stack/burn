@@ -1,0 +1,213 @@
+/// Modes: `scan DB SQL [INT...]` prints `text<TAB>int` rows; `flags DB SINCE` reads every row's
+/// data and tests the LIKE phrases; `hammer DB SECONDS` repeats a count; `gen FILE N` and
+/// `decode FILE` write and read a synthetic usage cache.
+namespace burngate
+
+priv const NEEDLES: [str; 7] = [
+    "free usage limit", "freelimit", "freeusagelimit", "kimi-k3.1-pro",
+    "deepseek-v4.1-flash", "opendesign", "deepseek-v4.1-flash-free",
+]
+
+priv fn int_of(v: bsqlite.OwnedVal) -> i64 {
+    match v { .Int(n) => n, _ => -1 }
+}
+
+priv fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open(path)?
+    db.set_busy_timeout(std.time.seconds(2))
+    db
+}
+
+priv fn trap_wrong_owner(wrong: bool) requires !wrong {}
+
+/// Closes a statement. A wrong owner cannot happen: each statement is prepared on `db`.
+priv fn finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(still) => loop (cur: bsqlite.Statement = move still) {
+            match move bsqlite.Statement.release_closed(move cur) {
+                .None => break,
+                .Some(live) => { trap_wrong_owner(true); continue(move live) }
+            }
+        }
+    }
+}
+
+priv fn scan(path: str, sql: str, params: [i64], mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path)?
+    defer bsqlite.Database.close(move db)
+    let st = db.prepare(sql)?
+    let n: u64 = 0
+    let run = try {
+        for i in 0..params.len() { st.bind((i + 1).to_u32(), .Int(params[i]))? }
+        while st.step(mut db)? == .Row {
+            n += 1
+            if st.column(0)? is .Text(t) { out.push_bytes(t) }
+            out.push_byte('\t')
+            out.push_i64(int_of(st.column(1)?))
+            out.push_byte('\n')
+        }
+    }
+    finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+    n
+}
+
+/// Reruns the whole read while another connection holds a lock, for at most 2 s. `set_busy_timeout`
+/// does not cover opening or every reader lock. Returns how many attempts were refused.
+priv fn scan_retry(path: str, sql: str, params: [i64], mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.wall().ns + 2_000_000_000
+    let refused: u64 = 0
+    while true {
+        out.clear()
+        match try scan(path, sql, params, mut out) {
+            .Ok(_) => return refused,
+            .Err(e) => {
+                if !(e is .Busy) || std.sys.Clock.wall().ns > deadline { fail e }
+                refused += 1
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+    }
+    refused
+}
+
+priv fn flags(path: str, since: i64, mut counts: Vec<u64>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path)?
+    defer bsqlite.Database.close(move db)
+    let st = db.prepare("SELECT id, time_created, time_updated, data FROM session_message WHERE time_created > ?")?
+    let n: u64 = 0
+    let low: std.bytes.Bytes = std.bytes.Bytes.new()
+    let run = try {
+        st.bind(1, .Int(since))?
+        while st.step(mut db)? == .Row {
+            n += 1
+            if st.column(3)? is .Text(t) {
+                low.clear()
+                for b in t { low.push_byte(std.text.ascii_lower(b)) }
+                for i in 0..7 {
+                    if low.view_of().find(0, low.len(), NEEDLES[i]) != low.len() { counts[i] = counts[i] + 1 }
+                }
+            }
+        }
+    }
+    finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+    n
+}
+
+/// One fixed-width cache record; `*_at` and `*_len` index the byte arena.
+@derive(Copy)
+priv struct Rec {
+    id_at: u32, id_len: u32, created: i64, updated: i64, model: u32,
+    input: i64, cache_read: i64, cache_write: i64, output: i64, reasoning: i64,
+    cost: f64, finish_at: u32, finish_len: u32, error_at: u32, error_len: u32, bits: u32,
+}
+
+priv const REC_BYTES: u64 = 100
+
+/// `n` rows shaped like the live ones: 30-byte ids, a short finish, every 20th row with an error.
+priv fn synthetic(n: u64) -> std.bytes.Bytes {
+    let arena: std.bytes.Bytes = std.bytes.Bytes.new()
+    let recs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * REC_BYTES)
+    for i in 0..n {
+        let id_at = arena.len()
+        arena.push_str("msg_0123456789abcdefgh${100_000_000 + i}")
+        let fin_at = arena.len()
+        arena.push_str("tool-calls")
+        let err_at = arena.len()
+        if i % 20 == 0 { for _k in 0..40 { arena.push_str("error text") } }
+        let end = arena.len()
+        recs.push_u32_le(id_at.to_u32()); recs.push_u32_le((fin_at - id_at).to_u32())
+        recs.push_u64_le(1_798_000_000_000 + i); recs.push_u64_le(1_798_000_000_500 + i)
+        recs.push_u32_le((i % 12).to_u32())
+        for k in 0..5 { recs.push_u64_le(i * 7 + k) }
+        recs.push_u64_le(std.f64.to_bits(0.25))
+        recs.push_u32_le(fin_at.to_u32()); recs.push_u32_le((err_at - fin_at).to_u32())
+        recs.push_u32_le(err_at.to_u32()); recs.push_u32_le((end - err_at).to_u32())
+        recs.push_u32_le(17)
+        recs.push_u32_le(0)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("BURNUC01")
+    out.push_u64_le(n)
+    out.push_u64_le(arena.len())
+    out.push_bytes(arena)
+    out.push_bytes(recs)
+    out
+}
+
+/// Decodes and bounds-checks every record. `.None` means the file must be rebuilt.
+priv fn decode(b: [u8]) -> Option<Vec<Rec>> {
+    let head: u64 = 24
+    if b.len() < head || b.find(0, 8, b"BURNUC01") != 0 { return .None }
+    let n = std.bytes.load_u64_le(b, 8)
+    let arena = std.bytes.load_u64_le(b, 16)
+    let left = b.len() - head
+    if arena > left || n > left / REC_BYTES || left - arena != n * REC_BYTES { return .None }
+    let out: Vec<Rec> = Vec.with_capacity<Rec>(n)
+    for i in 0..n {
+        let at = head + arena + i * REC_BYTES
+        let rec = Rec {
+            id_at: std.bytes.load_u32_le(b, at), id_len: std.bytes.load_u32_le(b, at + 4),
+            created: std.bytes.load_u64_le(b, at + 8).to_i64(), updated: std.bytes.load_u64_le(b, at + 16).to_i64(),
+            model: std.bytes.load_u32_le(b, at + 24), input: std.bytes.load_u64_le(b, at + 28).to_i64(),
+            cache_read: std.bytes.load_u64_le(b, at + 36).to_i64(), cache_write: std.bytes.load_u64_le(b, at + 44).to_i64(),
+            output: std.bytes.load_u64_le(b, at + 52).to_i64(), reasoning: std.bytes.load_u64_le(b, at + 60).to_i64(),
+            cost: std.f64.from_bits(std.bytes.load_u64_le(b, at + 68)),
+            finish_at: std.bytes.load_u32_le(b, at + 76), finish_len: std.bytes.load_u32_le(b, at + 80),
+            error_at: std.bytes.load_u32_le(b, at + 84), error_len: std.bytes.load_u32_le(b, at + 88),
+            bits: std.bytes.load_u32_le(b, at + 92),
+        }
+        if rec.id_at.to_u64() + rec.id_len.to_u64() > arena { return .None }
+        if rec.finish_at.to_u64() + rec.finish_len.to_u64() > arena { return .None }
+        if rec.error_at.to_u64() + rec.error_len.to_u64() > arena { return .None }
+        out.push(rec)
+    }
+    .Some(move out)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error, std.Malformed, std.Overflow, std.os.Errno } {
+    let a = std.os.args()
+    if a.len() < 2 { std.sys.Stdio.eprintln("usage: probe scan|flags|hammer|gen|decode ..."); return 2 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if a[0] == "scan" {
+        let params: Vec<i64> = []
+        for i in 3..a.len() { params.push(std.num.parse_i64(a[i])?) }
+        let _ = scan(a[1], a[2], params, mut out)?
+    } else if a[0] == "flags" {
+        let counts: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+        let n = flags(a[1], std.num.parse_i64(a[2])?, mut counts)?
+        out.push_str("rows $n")
+        for c in counts { out.push_str(" $c") }
+        out.push_byte('\n')
+    } else if a[0] == "hammer" {
+        let end = std.sys.Clock.wall().ns + std.num.parse_i64(a[2])? * 1_000_000_000
+        let last: i64 = -1
+        let busy: u64 = 0
+        let reads: u64 = 0
+        while std.sys.Clock.wall().ns < end {
+            let one: std.bytes.Bytes = std.bytes.Bytes.new()
+            busy += scan_retry(a[1], "SELECT 'n', count(*) FROM burn_gate", [], mut one)?
+            let n = std.num.parse_i64(one.to_str()?.trim()[2..])?
+            if n < last { out.push_str("BACKWARDS $last $n\n") }
+            last = n
+            reads += 1
+        }
+        out.push_str("reads $reads last $last busy_retries $busy\n")
+    } else if a[0] == "gen" {
+        std.sys.Fs.write(a[1], std.bytes.Bytes.into_vec(synthetic(std.num.parse_u64(a[2])?)))?
+    } else if a[0] == "decode" {
+        // Safe to map: the cache file is only ever replaced by rename.
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1]))?
+        let decoded = decode(map.view_of())
+        std.ReadMap.close(move map)?
+        let .Some(rows) = move decoded else { return 1 }
+        let total: i64 = 0
+        for r in rows { total += r.input }
+        out.push_str("rows ${rows.len()} input $total\n")
+    } else { return 2 }
+    std.sys.Stdio.write_out(out)?
+    0
+}

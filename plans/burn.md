@@ -1,6 +1,6 @@
 # burn: Blood rewrite of quotarev
 
-Status: approved 2026-12-26. Next: `bootstrap`, then `sqlite-gate`.
+Status: approved 2026-12-26. `bootstrap` and `sqlite-gate` are done (gate passed). Next: `stubs`.
 
 ## Context
 
@@ -78,6 +78,9 @@ quota-snapshot.json  free-flash.json   usage-cache.bin   claude-usage-cache.json
 - Lock: `std.os.lock_file` (non-blocking) on `usage-cache.lock`, retried every 20 ms for 2 s, then
   continue without the lock as Rust does.
 - SQLite reads use `prepare` + `step`, never `query_params`, because `RowSet` would hold 122 MB.
+- No SQL `ORDER BY`: it fails with `ResourceLimit` on the full read. Sort parsed rows by creation time instead,
+  keeping database order for equal times. Retry the whole read on `Busy` for up to 2 s. Load `usage-cache.bin`
+  through `Fs.mmap_ro_os`. Reasons and working code: `docs/sqlite-gate.md`, `gate/main.blood`.
 - `routing-state.json` and `context.md` are written by the refresher once per new reading, not per frame.
 - The refresher and the frame loop share a `std.sync.Channel`; `SIGINT` arrives through
   `std.sys.Signals.open` / `wait`, which also serves as the frame sleep.
@@ -149,19 +152,19 @@ separately, every second. The terminal can draw the blank screen in between. It 
 ## Orchestrator cards (run in order, not delegated)
 
 **`bootstrap`**
-- [ ] `git init`; commit this plan and the prompt first: `docs(plan): add burn`.
-- [ ] Run `bash ~/.agents/skills/blood-rewrite/scripts/bootstrap burn` as a dry run, then apply it.
-- [ ] `scripts/vendor`: `git archive v0.0.22 pkg/bsqlite pkg/time` from `${BLOOD_SRC:-~/coding/blood/blood-code}`
+- [x] `git init`; commit this plan and the prompt first: `docs(plan): add burn`.
+- [x] Run `bash ~/.agents/skills/blood-rewrite/scripts/bootstrap burn` as a dry run, then apply it.
+- [x] `scripts/vendor`: `git archive v0.0.22 pkg/bsqlite pkg/time` from `${BLOOD_SRC:-~/coding/blood/blood-code}`
       into git-ignored `pkg/`, writes `pkg/.version`. Also extract `std` and `docs` to git-ignored
       `.ref/blood`, so workers read v0.0.22 and not `main`.
-- [ ] Copy `tests/golden/` without `gen*.py`, `__pycache__` and `write_cases.jsonl`. Verify with `sha256sum`.
-- [ ] Save the draft README from Kevin's prompt as `docs/readme-draft.md`.
+- [x] Copy `tests/golden/` without `gen*.py`, `__pycache__` and `write_cases.jsonl`. Verify with `sha256sum`.
+- [x] Save the draft README from Kevin's prompt as `docs/readme-draft.md`.
 - Done: `blood check core app golden` exits 0. Commit: `build: scaffold burn workspace`.
 
 **`sqlite-gate`** (the falsifier; nothing else starts until it passes)
-- [ ] `sqlite3 -readonly <live db> ".backup <copy>"` into `~/.cache/burn-gate/` (directory mode 0700, about
+- [x] `sqlite3 -readonly <live db> ".backup <copy>"` into `~/.cache/burn-gate/` (directory mode 0700, about
       1 GB, private data). Delete the copy after the gate. Never point the probe at the live file.
-- [ ] `scripts/gate` builds a probe and prints one PASS/FAIL line per check:
+- [x] `scripts/gate` builds a probe and prints one PASS/FAIL line per check:
 
 | Check | Pass |
 |---|---|
@@ -170,7 +173,7 @@ separately, every second. The terminal can draw the blank screen in between. It 
 | `LIKE '%kimi-k3.1-pro%'` row count | equals `sqlite3` (284 on the live file today) |
 | Open + 15-minute look-back query, p50 of 10 | ≤ 15 ms |
 | Full 32-day read with flags, p50 of 3 | ≤ 1.5 s |
-| Reads for 10 s while Python commits 50 transactions/s to the copy in WAL mode | no wrong count, no error after a 2 s busy timeout |
+| 4 readers for 20 s while Python commits to the copy in WAL mode | no wrong count; every `Busy` recovers within 2 s of retries |
 | Decode a synthetic 73,000-row `usage-cache.bin`, median CPU time of 10 | ≤ 25 ms |
 
 - Reference: the `sqlite3` CLI took 0.25 s for the 32-day scan and under 10 ms for the look-back at load 50.

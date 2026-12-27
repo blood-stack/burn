@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Gate pkg/bsqlite and the binary cache on a private copy of the OpenCode database.
+
+usage: scripts/gate DB_COPY [--probe build/probe]
+
+DB_COPY must be a copy: the concurrency check writes to it. The live path is refused.
+Prints one PASS/FAIL line per check. Exit 0 all pass, 1 a check failed, 2 bad usage.
+"""
+import os, resource, sqlite3, statistics, subprocess, sys, threading, time
+
+DAY = 86_400_000
+
+
+def run(args):
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.perf_counter()
+    done = subprocess.run(args, capture_output=True, timeout=60)
+    wall = (time.perf_counter() - start) * 1000
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000
+    if done.returncode:
+        raise RuntimeError(f"{args[1]} exit {done.returncode}: {done.stderr.decode()[:200]}")
+    return done.stdout, wall, cpu
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    probe = "build/probe"
+    if len(args) == 3 and args[1] == "--probe":
+        probe = args.pop()
+        args.pop()
+    if len(args) != 1 or not os.path.isfile(args[0]) or not os.path.isfile(probe):
+        print(__doc__, file=sys.stderr)
+        return 2
+    path = os.path.realpath(args[0])
+    if "/.local/share/opencode/" in path:
+        print("error: refusing the live database; pass a copy", file=sys.stderr)
+        return 2
+    failed = []
+
+    def report(ok, text):
+        print(("PASS " if ok else "FAIL ") + text, flush=True)
+        if not ok:
+            failed.append(text)
+
+    db = sqlite3.connect(path)
+    newest = db.execute("SELECT max(time_created) FROM session_message").fetchone()[0]
+    since, recent = newest - 32 * DAY, newest - 900_000
+    base = "SELECT id, length(data) FROM session_message WHERE "
+    for name, where, params in (
+        ("32-day rows", "time_created > ?", (since,)),
+        ("look-back rows", "time_created > ?", (recent,)),
+        ("updated rows", "time_created > ? AND time_updated > ?", (since, recent)),
+        ("LIKE rows", "data LIKE '%kimi-k3.1-pro%'", ()),
+    ):
+        want = sorted(f"{i}\t{n}" for i, n in db.execute(base + where, params))
+        got = sorted(run([probe, "scan", path, base + where, *map(str, params)])[0].decode().splitlines())
+        report(got == want, f"{name}: {len(got)} rows, sqlite3 has {len(want)}")
+
+    phrases = ("free usage limit", "freelimit", "freeusagelimit", "kimi-k3.1-pro",
+               "deepseek-v4.1-flash", "opendesign", "deepseek-v4.1-flash-free")
+    sums = ",".join(f"sum(data LIKE '%{p}%')" for p in phrases)
+    want = " ".join(map(str, db.execute(f"SELECT count(*),{sums} FROM session_message WHERE time_created > ?", (since,)).fetchone()))
+    full = [run([probe, "flags", path, str(since)]) for _ in range(3)]
+    report(full[0][0].decode().strip() == "rows " + want, f"LIKE flags equal sqlite3: {want}")
+    wall = statistics.median(f[1] for f in full)
+    report(wall <= 1500, f"full 32-day read p50 {wall:.0f} ms (limit 1500)")
+
+    look = [run([probe, "scan", path, base + "time_created > ?", str(recent)])[1] for _ in range(10)]
+    report(statistics.median(look) <= 15, f"open + look-back p50 {statistics.median(look):.1f} ms with process start (limit 15)")
+
+    cache = path + ".cache"
+    run([probe, "gen", cache, "73000"])
+    cpu = statistics.median(run([probe, "decode", cache])[2] for _ in range(10))
+    report(cpu <= 25, f"decode 73,000 rows, {os.path.getsize(cache) / 1e6:.1f} MB: CPU p50 {cpu:.1f} ms (limit 25)")
+    os.remove(cache)
+
+    db.execute("DROP TABLE IF EXISTS burn_gate")
+    db.execute("CREATE TABLE burn_gate(n INTEGER)")
+    db.commit()
+    stop, commits = threading.Event(), [0]
+
+    def write():
+        w = sqlite3.connect(path, timeout=5)
+        while not stop.is_set():
+            w.execute("INSERT INTO burn_gate VALUES (1)")
+            w.commit()
+            commits[0] += 1
+            time.sleep(0.005)
+        w.close()
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    readers = [subprocess.Popen([probe, "hammer", path, "20"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+               for _ in range(4)]
+    out = " | ".join(r.communicate(timeout=60)[0].strip() for r in readers)
+    error = any(r.returncode for r in readers)
+    stop.set()
+    writer.join()
+    rows = db.execute("SELECT count(*) FROM burn_gate").fetchone()[0]
+    fair = commits[0] >= 100 and rows == commits[0]
+    report(not error and "BACKWARDS" not in out and fair, f"4 readers, 20 s beside a writer ({commits[0]} commits): {out}")
+    report(db.execute("PRAGMA quick_check").fetchone()[0] == "ok", "sqlite3 quick_check of the copy")
+    print("load " + open("/proc/loadavg").read().split()[0])
+    return 1 if failed else 0
+
+
+sys.exit(main())

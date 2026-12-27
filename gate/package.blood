@@ -1,0 +1,7 @@
+/// `burngate`: probe that measures `pkg/bsqlite` on a private database copy. Never shipped.
+Package {
+    name: "burngate"
+    version: "0.1.0"
+    entry: "burngate.main"
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+}
