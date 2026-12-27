@@ -1,0 +1,149 @@
+/// `core/bench_render.blood` parity with `src/bench/render.rs` and the
+/// Python `--model-bench` CLI case. Reads only the committed fixtures.
+namespace burncore
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn br_test_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id {
+            let body = cases[i].get("state") ?? .Null
+            return std.json.decode<State>(body.encode())?
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden state $id", found: .Missing }
+}
+
+/// `app/main.blood`'s `paint_bench`: the 16-colour wrapper used by
+/// `--model-bench`, reproduced here so the colour test has a caller.
+priv fn br_test_paint(text: str, style: Option<str>) -> str {
+    match style {
+        .Some(value) => {
+            if value.len > 0u64 {
+                let code = if value == "bold" {
+                    "1"
+                } else if value == "yellow" {
+                    "33"
+                } else if value == "red" {
+                    "31"
+                } else {
+                    value.clone()
+                }
+                "\u{1b}[${code}m${text}\u{1b}[0m\u{1b}[38;2;230;237;243m"
+            } else {
+                text.clone()
+            }
+        }
+        .None => text.clone()
+    }
+}
+
+/// A colourless callback, for the separators-only arm.
+priv fn br_test_identity(text: str, _style: Option<str>) -> str {
+    text.clone()
+}
+
+/// The first line containing `needle`, or `.None`.
+priv fn br_test_find(lines: Vec<str>, needle: str) -> Option<str> {
+    for i in 0u64..lines.len() {
+        if lines[i].contains(needle) { return .Some(lines[i].clone()) }
+    }
+    .None
+}
+
+/// The first differing line of two frames, for a readable failure.
+priv fn br_test_diff(got: str, want: str) -> str {
+    let got_lines = std.text.split(got, "\n")
+    let want_lines = std.text.split(want, "\n")
+    let shorter: u64 = if got_lines.len() < want_lines.len() { got_lines.len() } else { want_lines.len() }
+    for i in 0u64..shorter {
+        if got_lines[i] != want_lines[i] {
+            return "line ${i + 1u64}: got <${got_lines[i]}> want <${want_lines[i]}>"
+        }
+    }
+    if got_lines.len() != want_lines.len() {
+        return "line count: got ${got_lines.len()} want ${want_lines.len()}"
+    }
+    "identical"
+}
+
+/// Python `--model-bench --plain` on the CLI fixture; the Rust test is
+/// `cli_matches_every_golden_case` (`tests/golden_cli.rs`), case `model-bench`.
+test "model_bench_cli_matches_every_golden_case" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("cli_cases.jsonl")?
+        // The plan's 19 CLI cases plus the cut `history-empty` line.
+        assert cases.len() == 20u64
+        let states = burngolden.lines("state_cases.jsonl")?
+        assert states.len() == 28u64
+        let selected: u64 = 0u64
+        let checked: u64 = 0u64
+        for i in 0u64..cases.len() {
+            let id = burngolden.text(cases[i], "id")
+            if id != "model-bench" { continue }
+            selected = selected + 1u64
+            // The CLI fixture (`rolling.db`, throttled quota, 2026-12-15T14:00)
+            // is the recorded `rolling-throttled` state.
+            let state = br_test_state(states, "rolling-throttled")?
+            let lines = render_kimi(state, true, true, false, { text, style => paint(text, style, true, false) })
+            let got = abbrev_ds(std.text.join(lines, "\n"))
+            let want = burngolden.text(cases[i], "stdout")
+            if "${got}\n" != want { std.test.fail_msg("$id: model-bench text ${br_test_diff("${got}\n", want)}") }
+            std.test.assert_eq("$id: model-bench text", "${got}\n", want)
+            checked = checked + 1u64
+        }
+        assert selected == 1u64
+        assert checked == 1u64
+    }
+}
+
+/// The same case uncoloured and coloured: only the title carries ANSI in
+/// this state, and `strip_ansi` returns the uncoloured frame byte for byte.
+/// Triggered and partial guardrails are painted red and yellow.
+test "model_bench_colour_and_plain_paint_the_same_text" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = br_test_state(cases, "rolling-throttled")?
+        let plain = render_kimi(state.clone(), true, false, false, br_test_identity)
+        let colour = render_kimi(state.clone(), true, false, true, br_test_paint)
+        std.test.assert_eq("line count", "${plain.len()}", "${colour.len()}")
+
+        let title = "\u{1f4ca} MiniMax M4 daily driver + Kimi K3.1 Pro: Go ($10) vs Go Plus ($40)"
+        std.test.assert_eq("coloured title", colour[0], br_test_paint(title, .Some("bold")))
+        for i in 1u64..plain.len() {
+            std.test.assert_eq("colour line ${i}", colour[i], plain[i])
+        }
+        let escaped: u64 = 0u64
+        for i in 0u64..colour.len() {
+            if colour[i].contains("\u{1b}") { escaped = escaped + 1u64 }
+        }
+        assert escaped == 1u64
+        std.test.assert_eq("strip_ansi colour", strip_ansi(std.text.join(colour, "\n")), std.text.join(plain, "\n"))
+
+        let hot = state.clone()
+        hot.kimi_bench.minimax_guardrail.triggered = true
+        let reasons: Vec<str> = []
+        reasons.push("r1")
+        hot.kimi_bench.minimax_guardrail.reasons = reasons
+        hot.kimi_bench.minimax_guardrail.advice = "USE OCF"
+        let hot_lines = render_kimi(hot.clone(), true, false, true, br_test_paint)
+        match br_test_find(hot_lines, "MiniMax guardrail:") {
+            .Some(line) => std.test.assert_eq("red guardrail", line, br_test_paint("  \u{26a0}\u{fe0f} MiniMax guardrail: r1 \u{2192} USE OCF", .Some("red")))
+            .None => std.test.fail_msg("colour: no MiniMax guardrail line")
+        }
+        let hot_plain = render_kimi(hot, true, true, true, br_test_paint)
+        match br_test_find(hot_plain, "MiniMax guardrail:") {
+            .Some(line) => std.test.assert_eq("plain warning", line, "  WARNING MiniMax guardrail: r1 -> USE OCF")
+            .None => std.test.fail_msg("plain: no MiniMax guardrail line")
+        }
+
+        let partial = state.clone()
+        partial.kimi_bench.minimax_guardrail.spend_available = false
+        let empty: Vec<str> = []
+        partial.kimi_bench.minimax_guardrail.reasons = empty
+        let partial_lines = render_kimi(partial, false, false, true, br_test_paint)
+        match br_test_find(partial_lines, "MiniMax guardrail:") {
+            .Some(line) => std.test.assert_eq("yellow partial", line, br_test_paint("  \u{26a0}\u{fe0f} MiniMax guardrail: rolling 24h spend unavailable; 5h check only", .Some("yellow")))
+            .None => std.test.fail_msg("partial: no MiniMax guardrail line")
+        }
+    }
+}

@@ -1,4 +1,392 @@
-/// Text for the plan benchmark.
+/// Text for the plan benchmark: Python `render_kimi`, its wrapping and line helpers.
 namespace burncore
 
-pub fn render_kimi(state: State, detailed: bool, plain: bool, color: bool, paint_with: (str, Option<str>) -> str) -> Vec<str> { unported() }
+/// One plan's static figures, as `render_kimi`'s detailed cost rows read them.
+priv struct PlanHeader {
+    name: str,
+    monthly_usd: f64,
+    cad_monthly: f64,
+    upgrade_cad: Option<f64>,
+    monthly_pool_usd: f64,
+    monthly_requests: i64,
+    weekly_pool_usd: f64,
+    weekly_requests: i64,
+    five_hour_pool_usd: f64,
+    five_hour_requests: i64,
+    daily_ceiling_usd: f64,
+}
+
+/// One plan's capacity windows.
+priv struct PlanView {
+    name: str,
+    windows: PlanWindows,
+}
+
+/// Python's f-string decimal text: ties to even, as `std.text` formats.
+priv fn br_fixed(value: f64, places: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, places)
+}
+
+/// `num`: a float, its fixed decimals, or the dash.
+priv fn br_num(value: Option<f64>, decimals: Option<u64>, dash: str) -> str {
+    match value {
+        .Some(x) => {
+            match decimals {
+                .Some(places) => br_fixed(x, places),
+                .None => "${x}",
+            }
+        }
+        .None => dash.clone(),
+    }
+}
+
+/// `num_count`: an integer or the dash.
+priv fn br_count(value: Option<i64>, dash: str) -> str {
+    match value {
+        .Some(x) => "$x",
+        .None => dash.clone(),
+    }
+}
+
+/// `num_pct`: a whole percentage or the dash.
+priv fn br_pct(value: Option<f64>, dash: str) -> str {
+    match value {
+        .Some(x) => "${br_fixed(x, 0u64)}%",
+        .None => dash.clone(),
+    }
+}
+
+/// The zero window `render_kimi` substitutes for a missing `3d` or `24h` window.
+priv fn br_empty_window() -> UsageWindow {
+    UsageWindow {
+        tokens: Tokens { input: 0i64, cache_read: 0i64, cache_write: 0i64, output: 0i64, reasoning: 0i64 }
+        steps: 0i64
+        models: std.Map.new<str, i64>()
+        total_tokens: 0i64
+        kimi_cost_usd: 0.0
+        minimax_cost_usd: 0.0
+        deepseek_cost_usd: 0.0
+        hybrid_cost_usd: .None
+        hybrid_modeled: .None
+        hybrid_day_tokens: .None
+        hybrid_night_tokens: .None
+    }
+}
+
+/// The zero spend `render_kimi` substitutes for missing model spend.
+priv fn br_zero_spend() -> Spend {
+    Spend {
+        tokens: Tokens { input: 0i64, cache_read: 0i64, cache_write: 0i64, output: 0i64, reasoning: 0i64 }
+        steps: 0i64
+        db_cost: 0.0
+        total_tokens: 0i64
+        cost_usd: 0.0
+    }
+}
+
+/// One plan window by name; anything else is the `30d` window, as in Rust.
+priv fn br_plan_window(windows: PlanWindows, name: str) -> PlanWindow {
+    match name {
+        "5h" => windows.five_hour.clone(),
+        "7d" => windows.seven_day.clone(),
+        _ => windows.thirty_day.clone(),
+    }
+}
+
+/// `plan_headers`: the cost rows of both plans.
+priv fn br_plan_headers<Replay>(plans: Plans<Replay>) -> Vec<PlanHeader> {
+    let out: Vec<PlanHeader> = []
+    out.push(br_plan_header(plans.go))
+    out.push(br_plan_header(plans.go_plus))
+    out
+}
+
+priv fn br_plan_header<Replay>(plan: Plan<Replay>) -> PlanHeader {
+    PlanHeader {
+        name: plan.name.clone()
+        monthly_usd: plan.monthly_usd
+        cad_monthly: plan.cad_monthly
+        upgrade_cad: plan.upgrade_cad
+        monthly_pool_usd: plan.monthly_pool_usd
+        monthly_requests: plan.monthly_requests
+        weekly_pool_usd: plan.weekly_pool_usd
+        weekly_requests: plan.weekly_requests
+        five_hour_pool_usd: plan.five_hour_pool_usd
+        five_hour_requests: plan.five_hour_requests
+        daily_ceiling_usd: plan.daily_ceiling_usd
+    }
+}
+
+/// `plan_views`: each plan's name and windows.
+priv fn br_plan_views<Replay>(plans: Plans<Replay>) -> Vec<PlanView> {
+    let out: Vec<PlanView> = []
+    out.push(br_plan_view(plans.go))
+    out.push(br_plan_view(plans.go_plus))
+    out
+}
+
+priv fn br_plan_view<Replay>(plan: Plan<Replay>) -> PlanView {
+    PlanView { name: plan.name.clone(), windows: plan.windows.clone() }
+}
+
+/// The number of Unicode scalars in `text` (Rust `chars().count()`).
+priv fn br_char_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len {
+        let ch = std.text.decode_char(text, at)
+        at = at + ch.len
+        count = count + 1u64
+    }
+    count
+}
+
+/// Left-align `text` in `width` cells, as `{:<22}` does.
+priv fn br_pad_right(text: str, width: u64) -> str {
+    let gap: u64 = if width > text.len { width - text.len } else { 0u64 }
+    "${text}${std.text.repeat(" ", gap)}"
+}
+
+/// Python `render_kimi`'s wrapper: only lines over 120 columns, keeping the
+/// first line's indentation and indenting continuations by four more.
+priv fn br_wrap_line(line: str) -> Vec<str> {
+    if br_char_count(line) <= 120u64 {
+        let one: Vec<str> = []
+        one.push(line.clone())
+        return one
+    }
+    let indent: u64 = 0u64
+    while indent < line.len && std.text.is_ascii_space(line.byte(indent)) {
+        indent = indent + 1u64
+    }
+    let continuation = std.text.repeat(" ", indent + 4u64)
+    let out: Vec<str> = []
+    let current: str = line[0u64..indent].clone()
+    let has_word = false
+    for token in std.text.split(line[indent..line.len].clone(), " ") {
+        if token.len == 0u64 { continue }
+        if !has_word {
+            current.push(token)
+            has_word = true
+        } else if br_char_count(current) + 1u64 + br_char_count(token) <= 120u64 {
+            current.push(" ")
+            current.push(token)
+        } else {
+            out.push(current.clone())
+            current = continuation.clone()
+            current.push(token)
+        }
+    }
+    out.push(current)
+    out
+}
+
+/// One guardrail line, painted yellow when partial and red when triggered.
+priv fn br_render_guard(label: str, guard: Guardrail, primary: bool, detailed: bool, plain: bool, color: bool, arrow: str, mut out: Vec<str>, paint_with: (str, Option<str>) -> str from { paint_with }) {
+    if !guard.spend_available {
+        let status: str = "rolling 24h spend unavailable"
+        if guard.reasons.len() != 0u64 {
+            status.push("; ")
+            status.push(std.text.join(guard.reasons, "; "))
+            status.push(" ${arrow} ")
+            status.push(guard.advice)
+        } else {
+            status.push("; 5h check only")
+        }
+        let prefix: str = if plain { "  PARTIAL" } else { "  \u{26a0}\u{fe0f}" }
+        let style: Option<str> = if color && !plain { .Some("yellow") } else { .None }
+        out.push(paint_with("${prefix} ${label} guardrail: ${status}", style))
+        return
+    }
+    if guard.triggered {
+        let advice: str = if detailed {
+            guard.advice
+        } else if primary {
+            "use ocf -> ocd"
+        } else {
+            "use ocf -> ocd -> oc"
+        }
+        let prefix: str = if plain { "  WARNING" } else { "  \u{26a0}\u{fe0f}" }
+        let style: Option<str> = if color && !plain { .Some("red") } else { .None }
+        out.push(paint_with("${prefix} ${label} guardrail: ${std.text.join(guard.reasons, "; ")} ${arrow} ${advice}", style))
+    } else if detailed || primary {
+        let prefix: str = if plain { "  OK" } else { "  \u{2705}" }
+        out.push("${prefix} ${label} guardrail: ${guard.advice}")
+    }
+}
+
+/// The two plan groups' capacity rows, in plan order.
+priv fn br_plan_rows(label: str, plans: Vec<PlanView>, window_count: u64, dash: str, mut out: Vec<str>) {
+    for p in 0u64..plans.len() {
+        let plan = plans[p].clone()
+        for w in 0u64..window_count {
+            let window_name: str = if w == 0u64 { "5h" } else if w == 1u64 { "7d" } else { "30d" }
+            let window = br_plan_window(plan.windows, window_name)
+            let session_15: Option<i64> = match window.sessions.lookup_str("15-turn slice") { .Some(count) => count, .None => .None }
+            let session_25: Option<i64> = match window.sessions.lookup_str("25-turn interactive") { .Some(count) => count, .None => .None }
+            let session_50: Option<i64> = match window.sessions.lookup_str("50-turn marathon") { .Some(count) => count, .None => .None }
+            let capacity = "${br_count(session_15, dash)}/${br_count(session_25, dash)}/${br_count(session_50, dash)}"
+            let line: str = "  ${label} ${plan.name} ${window_name} ${br_pct(window.remaining_pct, dash)}: $$${br_num(window.remaining_usd, .Some(2u64), dash)} / ${br_num(window.token_headroom_m, .Some(1u64), dash)}M tok"
+            if window_name == "5h" {
+                line.push(" / ~${br_count(window.remaining_requests, dash)} steps")
+            }
+            line.push(" / ")
+            line.push(capacity)
+            line.push(" sessions")
+            out.push(line)
+        }
+    }
+}
+
+/// One plan group's session cost rows, header first.
+priv fn br_session_rows(label: str, sessions: Vec<BenchSession>, mut out: Vec<str>) {
+    out.push("  ${label} session models (15-turn / 25-turn / 50-turn):")
+    for i in 0u64..sessions.len() {
+        let session = sessions[i].clone()
+        out.push("    ${br_pad_right(session.label, 22u64)} ~${session.end_context_tokens / 1000i64}k end ctx, $$${br_fixed(session.cost_usd, 2u64)}/session")
+    }
+}
+
+pub fn render_kimi(state: State, detailed: bool, plain: bool, color: bool, paint_with: (str, Option<str>) -> str) -> Vec<str> {
+    let benchmark = state.kimi_bench.clone()
+    let dash: str = if plain { "-" } else { "\u{2014}" }
+    let separator: str = if plain { " | " } else { " \u{b7} " }
+    let arrow: str = if plain { "->" } else { "\u{2192}" }
+
+    let remaining = benchmark.quota_remaining_pct
+    let kimi_plans = benchmark.plans.clone()
+    let minimax = benchmark.minimax.clone()
+    let minimax_plans = minimax.plans.clone()
+    let workload = benchmark.workload.clone()
+    let replay = benchmark.replay
+    let out: Vec<str> = []
+
+    let title = "MiniMax M4 daily driver + Kimi K3.1 Pro: Go ($10) vs Go Plus ($40)"
+    let title_prefix: str = if plain { "# " } else { "\u{1f4ca} " }
+    out.push(paint_with("${title_prefix}${title}", .Some("bold")))
+
+    if detailed {
+        let rows: [(str, str, Rates, Vec<PlanHeader>); 2] = [
+            ("MiniMax M4", MINIMAX_M4.clone(), MINIMAX_RATES, br_plan_headers(minimax_plans.clone())),
+            ("Kimi K3.1 Pro", KIMI_MODEL.clone(), KIMI_RATES, br_plan_headers(kimi_plans.clone())),
+        ]
+        for (label, model, rates, plans) in rows {
+            out.push("  ${label} rates (${model}): $$${br_fixed(rates.input, 2u64)}/1M uncached in${separator}$$${br_fixed(rates.cache_read, 2u64)}/1M cached in${separator}$$${br_fixed(rates.output, 2u64)}/1M out")
+            for plan in plans {
+                let upgrade: str = match plan.upgrade_cad {
+                    .Some(cad) => " (+C$$${br_fixed(cad, 2u64)}/mo upgrade)",
+                    .None => "",
+                }
+                let approx: str = if plain { "~" } else { "\u{2248}" }
+                out.push("    ${plan.name}: US$$${br_fixed(plan.monthly_usd, 0u64)}/mo ${approx} C$$${br_fixed(plan.cad_monthly, 2u64)}/mo at ${br_fixed(benchmark.fx.usd_cad, 4u64)} FX + 13% HST${upgrade}")
+                out.push("      monthly $$${br_fixed(plan.monthly_pool_usd, 2u64)} (~${plan.monthly_requests} req)${separator}weekly 50% $$${br_fixed(plan.weekly_pool_usd, 2u64)} (~${plan.weekly_requests} req)")
+                out.push("      5h 20% $$${br_fixed(plan.five_hour_pool_usd, 2u64)} (~${plan.five_hour_requests} req)${separator}daily $$${br_fixed(plan.daily_ceiling_usd, 2u64)}/day")
+            }
+        }
+    }
+
+    out.push("  Live OpenCode Go remaining: 5h ${br_pct(remaining.five_hour, dash)}${separator}7d ${br_pct(remaining.seven_day, dash)}${separator}30d ${br_pct(remaining.thirty_day, dash)}")
+
+    if workload.available {
+        let window_3d = match workload.windows.get_cloned_str("3d") { .Some(w) => w, .None => br_empty_window() }
+        let window_24h = match workload.windows.get_cloned_str("24h") { .Some(w) => w, .None => br_empty_window() }
+        out.push("  3d replay: ${window_3d.steps} steps / ${br_fixed(window_3d.total_tokens.to_f64() / 1_000_000.0, 2u64)}M tok = $$${br_fixed(window_3d.minimax_cost_usd, 2u64)} MiniMax / $$${br_fixed(window_3d.kimi_cost_usd, 2u64)} Kimi")
+        if detailed {
+            out.push("    token mix: in ${br_fixed((window_3d.tokens.input + window_3d.tokens.cache_write).to_f64() / 1_000_000.0, 2u64)}M, cached ${br_fixed(window_3d.tokens.cache_read.to_f64() / 1_000_000.0, 2u64)}M, out+reasoning ${br_fixed((window_3d.tokens.output + window_3d.tokens.reasoning).to_f64() / 1_000_000.0, 2u64)}M")
+        }
+        out.push("  24h observed: ${window_24h.steps} steps / ${br_fixed(window_24h.total_tokens.to_f64() / 1_000_000.0, 2u64)}M tok")
+        let spend_models: [(str, str); 2] = [
+            ("MiniMax M4", MINIMAX_M4.clone()),
+            ("Kimi K3.1 Pro", KIMI_MODEL.clone()),
+        ]
+        for (label, model) in spend_models {
+            let spend = match benchmark.model_spend_24h.get_cloned_str(model) {
+                .Some(s) => s,
+                .None => br_zero_spend(),
+            }
+            out.push("  Rolling 24h ${label}: $$${br_fixed(spend.cost_usd, 2u64)} rate-adjusted (${spend.steps} steps${separator}raw DB $$${br_fixed(spend.db_cost, 4u64)})")
+        }
+        if detailed {
+            let spend = match benchmark.kimi_spend_so_far {
+                .Some(s) => s,
+                .None => br_zero_spend(),
+            }
+            out.push("  All-time Kimi record: $$${br_fixed(spend.cost_usd, 2u64)} rate-adjusted (${spend.steps} steps, ${br_fixed(spend.total_tokens.to_f64() / 1_000_000.0, 2u64)}M tok${separator}raw DB $$${br_fixed(spend.db_cost, 4u64)})")
+        }
+    } else {
+        let error: str = match workload.error {
+            .Some(text) => text,
+            .None => "unavailable",
+        }
+        out.push("  Workload: ${error}")
+    }
+
+    let window_count: u64 = if detailed { 3u64 } else { 1u64 }
+    br_plan_rows("MiniMax", br_plan_views(minimax_plans.clone()), window_count, dash, mut out)
+    br_plan_rows("Kimi", br_plan_views(kimi_plans.clone()), window_count, dash, mut out)
+    out.push("  Session order: 15-turn / 25-turn / 50-turn; steps are estimated requests.")
+
+    if detailed {
+        br_session_rows("MiniMax", minimax.sessions.clone(), mut out)
+        br_session_rows("Kimi", benchmark.sessions.clone(), mut out)
+    }
+
+    if replay.tokens_3d != 0i64 {
+        let mode: str = if replay.hybrid_modeled {
+            "modeled 30% MiniMax + 70% DeepSeek"
+        } else {
+            "observed MiniMax day + DeepSeek overnight"
+        }
+        out.push("  3d Replay/mo: ${mode}")
+        let plan_names: [str; 2] = [minimax_plans.go.name.clone(), minimax_plans.go_plus.name.clone()]
+        let mini_copies: [Option<f64>; 2] = [minimax_plans.go.replay.copies_per_month_100pct_minimax, minimax_plans.go_plus.replay.copies_per_month_100pct_minimax]
+        let mini_hybrid: [Option<f64>; 2] = [minimax_plans.go.replay.copies_per_month_hybrid, minimax_plans.go_plus.replay.copies_per_month_hybrid]
+        let mini_tokens: [Option<f64>; 2] = [minimax_plans.go.replay.usable_m_tokens_per_cad_minimax, minimax_plans.go_plus.replay.usable_m_tokens_per_cad_minimax]
+        let mini_hybrid_tokens: [Option<f64>; 2] = [minimax_plans.go.replay.usable_m_tokens_per_cad_hybrid, minimax_plans.go_plus.replay.usable_m_tokens_per_cad_hybrid]
+        let kimi_copies: [Option<f64>; 2] = [kimi_plans.go.replay.copies_per_month_100pct_kimi, kimi_plans.go_plus.replay.copies_per_month_100pct_kimi]
+        let kimi_tokens: [Option<f64>; 2] = [kimi_plans.go.replay.usable_m_tokens_per_cad_kimi, kimi_plans.go_plus.replay.usable_m_tokens_per_cad_kimi]
+        for k in 0u64..2u64 {
+            out.push("    ${plan_names[k]}: ${br_num(mini_copies[k], .Some(2u64), dash)}x MiniMax / ${br_num(kimi_copies[k], .Some(2u64), dash)}x Kimi / ${br_num(mini_hybrid[k], .Some(2u64), dash)}x Hybrid")
+            out.push("      M tok/C$$: ${br_num(mini_tokens[k], .Some(1u64), dash)} MiniMax / ${br_num(kimi_tokens[k], .Some(1u64), dash)} Kimi / ${br_num(mini_hybrid_tokens[k], .Some(1u64), dash)} Hybrid")
+        }
+    }
+
+    br_render_guard("MiniMax", benchmark.minimax_guardrail, true, detailed, plain, color, arrow, mut out, paint_with)
+    if detailed {
+        br_render_guard("Kimi", benchmark.guardrail, false, detailed, plain, color, arrow, mut out, paint_with)
+        let guard_rows: [(str, Guardrail); 2] = [
+            ("MiniMax", benchmark.minimax_guardrail.clone()),
+            ("Kimi", benchmark.guardrail.clone()),
+        ]
+        for (label, guard) in guard_rows {
+            out.push("  ${label} thresholds: rolling 24h <= $$${br_fixed(guard.thresholds.rolling_24h_usd.go, 2u64)}/day Go / $$${br_fixed(guard.thresholds.rolling_24h_usd.go_plus, 2u64)}/day Go Plus; 5h remaining >= 25%")
+            if guard.daily_burn_pct is .Some(burn) {
+                let go: f64 = match guard.daily_burn_usd_go { .Some(usd) => usd, .None => 0.0 }
+                let plus: f64 = match guard.daily_burn_usd_go_plus { .Some(usd) => usd, .None => 0.0 }
+                out.push("    informational cycle burn: ${br_fixed(burn, 2u64)}%/day ($$${br_fixed(go, 2u64)}/day Go, $$${br_fixed(plus, 2u64)}/day Go Plus); not a throttle trigger")
+            }
+            let commands: Vec<str> = []
+            if label == "MiniMax" {
+                commands.push("ocf")
+                commands.push("ocd")
+            } else {
+                commands.push("ocf")
+                commands.push("ocd")
+                commands.push("oc")
+            }
+            let fallback: str = ""
+            let pairs: u64 = if commands.len() < guard.switch_to.len() { commands.len() } else { guard.switch_to.len() }
+            for k in 0u64..pairs {
+                if k > 0u64 { fallback.push(" -> ") }
+                fallback.push("${commands[k]} (${guard.switch_to[k]})")
+            }
+            out.push("    fallback order: ${fallback}")
+        }
+    }
+
+    let wrapped: Vec<str> = []
+    for line in out {
+        for broke in br_wrap_line(line) { wrapped.push(broke.clone()) }
+    }
+    wrapped
+}
