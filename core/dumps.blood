@@ -1,6 +1,393 @@
 /// Python's JSON output, byte for byte.
 namespace burncore
 
-pub fn python_state_value(state: State, quota: std.json.Value) -> std.json.Value { unported() }
+/// The state as Python would hold it: insertion-ordered objects, and numbers
+/// that `build` copied from the quota payload keep their integer text.
+pub fn python_state_value(state: State, quota: std.json.Value) -> std.json.Value {
+    let value = try { std.json.Value.parse(std.json.encode(state))? } catch { std.json.Bad { .. } => .Null }
+    let restored = restore_quota_integers(move value, quota)
+    reorder_python_objects(move restored)
+}
 
-pub fn python_json_dumps(value: std.json.Value) -> str { unported() }
+/// `json.dumps(value, indent=2)` with its default `ensure_ascii=True`.
+pub fn python_json_dumps(value: std.json.Value) -> str {
+    let out: str = ""
+    write_json(value, 0u64, mut out)
+    out
+}
+
+priv fn write_json(value: std.json.Value, depth: u64, mut out: str) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: number } => write_number(number.text, mut out),
+        .Str { value: text } => push_quoted(mut out, text),
+        .List { items } => write_list(items, depth, mut out),
+        .Object { keys, values } => write_object(keys, values, depth, mut out),
+    }
+}
+
+priv fn write_list(items: buf<std.json.Value>, depth: u64, mut out: str) {
+    if items.len() == 0u64 {
+        out.push("[]")
+        return
+    }
+    out.push("[\n")
+    for i in 0u64..items.len() {
+        write_indent(depth + 1u64, mut out)
+        write_json(items[i], depth + 1u64, mut out)
+        if i + 1u64 < items.len() { out.push(",\n") } else { out.push("\n") }
+    }
+    write_indent(depth, mut out)
+    out.push("]")
+}
+
+priv fn write_object(keys: buf<str>, values: buf<std.json.Value>, depth: u64, mut out: str) {
+    if keys.len() == 0u64 {
+        out.push("{}")
+        return
+    }
+    out.push("{\n")
+    for i in 0u64..keys.len() {
+        write_indent(depth + 1u64, mut out)
+        push_quoted(mut out, keys[i])
+        out.push(": ")
+        write_json(values[i], depth + 1u64, mut out)
+        if i + 1u64 < keys.len() { out.push(",\n") } else { out.push("\n") }
+    }
+    write_indent(depth, mut out)
+    out.push("}")
+}
+
+priv fn write_indent(depth: u64, mut out: str) {
+    if depth > 0u64 { out.push("  ".repeat(depth)) }
+}
+
+/// Python's `json.dumps` prints an int as `str(int)` and a float as `repr`.
+priv fn write_number(text: str, mut out: str) {
+    if is_integer_text(text) {
+        if text == "-0" { out.push("0") } else { out.push(text) }
+    } else {
+        out.push(python_float_text(text))
+    }
+}
+
+priv fn is_integer_text(text: str) -> bool {
+    !std.text.contains(text, ".") && !std.text.contains(text, "e") && !std.text.contains(text, "E")
+}
+
+/// Python `repr(float)`: the shortest round-trip digits, with its own layout: a
+/// signed two-digit exponent (`1e-05`, `1e+16`) and `inf` spelled `Infinity`.
+priv fn python_float_text(text: str) -> str {
+    let parsed = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return text.clone() }
+    let raw: str = ""
+    raw.push_f64_shortest(parsed)
+    if raw == "NaN" { return "NaN" }
+    if raw == "inf" { return "Infinity" }
+    if raw == "-inf" { return "-Infinity" }
+    let at_e = try { std.text.find(raw, "e")? } catch { NotFound { .. } => return raw }
+    let mantissa = raw[0u64..at_e].clone()
+    let exponent_text = raw[at_e + 1u64..raw.len()].clone()
+    let exponent = try { std.num.parse_i64(exponent_text)? } catch {
+        std.Malformed { .. } => return raw,
+        std.Overflow { .. } => return raw,
+    }
+    let sign = if exponent < 0i64 { "-" } else { "+" }
+    let magnitude: u64 = if exponent < 0i64 { (-exponent).to_u64() } else { exponent.to_u64() }
+    let digits = if magnitude < 10u64 { "0${magnitude}" } else { "${magnitude}" }
+    "${mantissa}e${sign}${digits}"
+}
+
+/// `ensure_ascii=True`: printable ASCII stays, everything else becomes `\uXXXX`.
+priv fn push_quoted(mut out: str, text: str) {
+    out.push_byte(34u8)
+    loop (i: u64 = 0) {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 34u8 { out.push("\\\""); continue(i + 1u64) }
+        if b == 92u8 { out.push("\\\\"); continue(i + 1u64) }
+        if b == 8u8 { out.push("\\b"); continue(i + 1u64) }
+        if b == 12u8 { out.push("\\f"); continue(i + 1u64) }
+        if b == 10u8 { out.push("\\n"); continue(i + 1u64) }
+        if b == 13u8 { out.push("\\r"); continue(i + 1u64) }
+        if b == 9u8 { out.push("\\t"); continue(i + 1u64) }
+        if b >= 32u8 && b <= 126u8 { out.push_byte(b); continue(i + 1u64) }
+        if b < 32u8 {
+            push_u_escape(mut out, b.to_u64())
+            continue(i + 1u64)
+        }
+        let decoded = std.text.decode_char(text, i)
+        let scalar = decoded.c.to_u64()
+        if scalar > 0xFFFFu64 {
+            let value = scalar - 0x10000u64
+            push_u_escape(mut out, 0xD800u64 + (value >> 10))
+            push_u_escape(mut out, 0xDC00u64 + (value & 0x3FF))
+        } else {
+            push_u_escape(mut out, scalar)
+        }
+        continue(i + decoded.len)
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_u_escape(mut out: str, scalar: u64) {
+    out.push("\\u")
+    out.push_byte(std.enc.hex_digit_lower((scalar >> 12) & 0xF) & 127u8)
+    out.push_byte(std.enc.hex_digit_lower((scalar >> 8) & 0xF) & 127u8)
+    out.push_byte(std.enc.hex_digit_lower((scalar >> 4) & 0xF) & 127u8)
+    out.push_byte(std.enc.hex_digit_lower(scalar & 0xF) & 127u8)
+}
+
+/// Python `window_metric` copies `pace.burnMultiple` verbatim, so a quota
+/// integer stays an integer. Rust stores the metric as `f64`; put the original
+/// JSON number back when the value is unchanged.
+priv fn restore_quota_integers(move value: std.json.Value, quota: std.json.Value) -> std.json.Value {
+    match move value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0u64..keys.len() {
+                if keys[i] == "lanes" {
+                    out.push(keys[i].clone(), restore_lanes(move values[i].clone(), quota))
+                } else {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        }
+        other => other,
+    }
+}
+
+priv fn restore_lanes(move lanes: std.json.Value, quota: std.json.Value) -> std.json.Value {
+    match move lanes {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() { out.push(restore_lane(move items[i].clone(), quota)) }
+            .List { items: out }
+        }
+        other => other,
+    }
+}
+
+priv fn restore_lane(move lane: std.json.Value, quota: std.json.Value) -> std.json.Value {
+    let provider = str_member(lane, "provider") ?? ""
+    match move lane {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0u64..keys.len() {
+                if keys[i] == "windows" {
+                    out.push(keys[i].clone(), restore_windows(move values[i].clone(), quota, provider))
+                } else {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        }
+        other => other,
+    }
+}
+
+priv fn restore_windows(move windows: std.json.Value, quota: std.json.Value, provider: str) -> std.json.Value {
+    match move windows {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                out.push(restore_window(move items[i].clone(), quota, provider))
+            }
+            .List { items: out }
+        }
+        other => other,
+    }
+}
+
+priv fn restore_window(move window: std.json.Value, quota: std.json.Value, provider: str) -> std.json.Value {
+    let id = str_member(window, "id") ?? ""
+    let replacement: Option<str> = match raw_burn_multiple(quota, provider, id) {
+        .Some(raw) => integer_burn_multiple(window, raw),
+        .None => Option.None,
+    }
+    match move window {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0u64..keys.len() {
+                if keys[i] == "burn_multiple" {
+                    match replacement {
+                        .Some(text) => out.push(keys[i].clone(), std.json.Value.Number { value: std.json.Number { text: text.clone() } }),
+                        .None => out.push(keys[i].clone(), values[i].clone()),
+                    }
+                } else {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        }
+        other => other,
+    }
+}
+
+/// The raw integer text to restore for this window, or `.None`.
+priv fn integer_burn_multiple(window: std.json.Value, raw: std.json.Value) -> Option<str> {
+    if raw.as_i64() is .None && raw.as_u64() is .None { return .None }
+    let raw_value = raw.as_f64() ?? return .None
+    let current = try { window.get("burn_multiple")? } catch { NotFound { .. } => return .None }
+    let current_value = current.as_f64() ?? return .None
+    if current_value != raw_value { return .None }
+    match raw {
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+/// The quota payload's `pace.burnMultiple` for one provider window.
+priv fn raw_burn_multiple(quota: std.json.Value, provider: str, id: str) -> Option<std.json.Value> {
+    let providers = try { quota.get("providers")? } catch { NotFound { .. } => return .None }
+    match providers {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let entry = items[i].clone()
+                if str_member(entry, "provider") is .Some(name) && name == provider {
+                    let windows = entry.get("windows") ?? .Null
+                    match windows {
+                        .List { items: entries } => {
+                            for j in 0u64..entries.len() {
+                                let window = entries[j].clone()
+                                if str_member(window, "id") is .Some(window_id) && window_id == id {
+                                    let pace = try { window.get("pace")? } catch { NotFound { .. } => return .None }
+                                    let raw = try { pace.get("burnMultiple")? } catch { NotFound { .. } => return .None }
+                                    return .Some(raw)
+                                }
+                            }
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn str_member(value: std.json.Value, key: str) -> Option<str> {
+    let found = try { value.get(key)? } catch { NotFound { .. } => return .None }
+    found.as_str()
+}
+
+/// Python dictionaries keep their insertion order; `serde` keeps the struct's
+/// field order. Rewrite the nested maps whose Python order differs.
+priv fn reorder_python_objects(move value: std.json.Value) -> std.json.Value {
+    match move value {
+        .Object { keys, values } => {
+            let order = python_key_order(keys)
+            let out = std.json.object()
+            match order {
+                .Some(names) => {
+                    for j in 0u64..names.len() {
+                        for i in 0u64..keys.len() {
+                            if keys[i] == names[j] {
+                                out.push(keys[i].clone(), reorder_python_objects(move values[i].clone()))
+                            }
+                        }
+                    }
+                    for i in 0u64..keys.len() {
+                        if !names_has(names, keys[i]) {
+                            out.push(keys[i].clone(), reorder_python_objects(move values[i].clone()))
+                        }
+                    }
+                }
+                .None => {
+                    for i in 0u64..keys.len() {
+                        out.push(keys[i].clone(), reorder_python_objects(move values[i].clone()))
+                    }
+                }
+            }
+            out.finish()
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                out.push(reorder_python_objects(move items[i].clone()))
+            }
+            .List { items: out }
+        }
+        other => other,
+    }
+}
+
+/// Python key orders for the state objects whose field order differs.
+priv fn python_key_order(keys: buf<str>) -> Option<Vec<str>> {
+    if keys.len() == 4u64 && names_has_buf(keys, "cache_write") {
+        let order: Vec<str> = ["input", "cache_read", "output", "cache_write"]
+        return .Some(order)
+    }
+    if names_has_buf(keys, "monthly_requests") {
+        let order: Vec<str> = [
+            "name", "monthly_usd", "cad_monthly", "monthly_pool_usd", "weekly_pool_usd",
+            "five_hour_pool_usd", "daily_ceiling_usd", "monthly_requests", "weekly_requests",
+            "five_hour_requests", "upgrade_cad", "windows", "replay",
+        ]
+        return .Some(order)
+    }
+    if names_has_buf(keys, "sessions") && names_has_buf(keys, "remaining_requests") {
+        let order: Vec<str> = [
+            "pool_usd", "remaining_pct", "remaining_usd", "token_headroom_m", "remaining_requests", "sessions",
+        ]
+        return .Some(order)
+    }
+    if names_has_buf(keys, "copies_per_month_hybrid") {
+        let order: Vec<str> = if names_any_suffix(keys, "_kimi") {
+            [
+                "copies_per_month_100pct_kimi", "copies_per_month_hybrid",
+                "usable_m_tokens_per_cad_kimi", "usable_m_tokens_per_cad_hybrid",
+            ]
+        } else {
+            [
+                "copies_per_month_100pct_minimax", "copies_per_month_hybrid",
+                "usable_m_tokens_per_cad_minimax", "usable_m_tokens_per_cad_hybrid",
+            ]
+        }
+        return .Some(order)
+    }
+    if names_has_buf(keys, "buffer_until_iso") {
+        let order: Vec<str> = [
+            "steps_24h", "tokens_24h", "hits_24h", "exhausted", "checked", "track",
+            "limit_estimate", "buffer_tokens_30m", "buffer_steps_30m", "buffer_reached",
+            "buffer_until", "buffer_until_iso", "reason",
+        ]
+        return .Some(order)
+    }
+    if names_has_buf(keys, "enabled") && names_has_buf(keys, "source") {
+        let order: Vec<str> = ["enabled", "reason", "limits", "source", "quota"]
+        return .Some(order)
+    }
+    if names_has_buf(keys, "sustain_pct_day") {
+        let order: Vec<str> = [
+            "id", "label", "remaining_pct", "resets_in", "resets_in_seconds", "resets_at",
+            "days_left", "sustain_pct_day", "sustain_abs_day", "unit", "burn_multiple",
+            "pool", "resets_ts", "status", "pace_source", "local_spend_usd", "manual_check",
+        ]
+        return .Some(order)
+    }
+    .None
+}
+
+priv fn names_has_buf(keys: buf<str>, name: str) -> bool {
+    for i in 0u64..keys.len() {
+        if keys[i] == name { return true }
+    }
+    false
+}
+
+priv fn names_any_suffix(keys: buf<str>, suffix: str) -> bool {
+    for i in 0u64..keys.len() {
+        if std.text.ends_with(keys[i], suffix) { return true }
+    }
+    false
+}
+
+priv fn names_has(names: Vec<str>, name: str) -> bool {
+    for i in 0u64..names.len() {
+        if names[i] == name { return true }
+    }
+    false
+}

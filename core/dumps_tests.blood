@@ -1,0 +1,284 @@
+/// `core/dumps.blood` byte parity with `python_state_value` and
+/// `python_json_dumps` in `src/main.rs`, against the committed golden files.
+namespace burncore
+
+/// The golden case named `id`, or `Bad` when the fixture has no such line.
+priv fn d_case(cases: Vec<std.json.Value>, id: str) -> std.json.Value fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id { return cases[i].clone() }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden case $id", found: .Missing }
+}
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn d_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    let case = d_case(cases, id)?
+    let body = case.get("state") ?? .Null
+    std.json.decode<State>(body.encode())?
+}
+
+/// `kimi_bench.workload.db_path` of a recorded state: which fixture database it read.
+priv fn d_db_path(case: std.json.Value) -> str {
+    let workload = ((case.get("state") ?? .Null).get("kimi_bench") ?? .Null).get("workload") ?? .Null
+    (workload.get("db_path") ?? .Null).as_str() ?? ""
+}
+
+/// Whether one CLI `argv` list carries `--json`.
+priv fn d_is_json(argv: std.json.Value) -> bool {
+    for i in 0u64..argv.len() {
+        if (argv.at(i) ?? .Null).as_str() is .Some(flag) && flag == "--json" { return true }
+    }
+    false
+}
+
+/// The first byte where `got` and `want` differ, as text; `""` when identical.
+priv fn d_diff(got: str, want: str) -> str {
+    let shared = std.num.min(got.len(), want.len())
+    for i in 0u64..shared {
+        if got.byte(i) != want.byte(i) {
+            return "differs at byte ${i} of ${got.len()} (want ${want.len()})"
+        }
+    }
+    if got.len() != want.len() { return "differs at length: ${got.len()} bytes, want ${want.len()}" }
+    ""
+}
+
+/// Object keys joined by `,` in written order, or `not-object`.
+priv fn d_keys(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, .. } => {
+            let out: str = ""
+            for i in 0u64..keys.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(keys[i].clone())
+            }
+            out
+        }
+        _ => "not-object",
+    }
+}
+
+/// The number text of `v`, or `not-number`.
+priv fn d_number(v: std.json.Value) -> str {
+    match v {
+        .Number { value } => value.text.clone(),
+        _ => "not-number",
+    }
+}
+
+/// A lane's `windows[index].burn_multiple` text, found by provider name.
+priv fn d_burn(lanes: std.json.Value, provider: str, index: u64) -> str {
+    for i in 0u64..lanes.len() {
+        let lane = lanes.at(i) ?? .Null
+        if (lane.get("provider") ?? .Null).as_str() is .Some(name) && name == provider {
+            let window = (lane.get("windows") ?? .Null).at(index) ?? .Null
+            return d_number(window.get("burn_multiple") ?? .Null)
+        }
+    }
+    "no-lane"
+}
+
+/// The lane object whose `provider` is `provider`, or `.Null`.
+priv fn d_lane(lanes: std.json.Value, provider: str) -> std.json.Value {
+    for i in 0u64..lanes.len() {
+        let lane = lanes.at(i) ?? .Null
+        if (lane.get("provider") ?? .Null).as_str() is .Some(name) && name == provider {
+            return lane
+        }
+    }
+    .Null
+}
+
+test "python_json_dumps_matches_the_json_cli_case" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("cli_cases.jsonl")?
+        let states = burngolden.lines("state_cases.jsonl")?
+        assert states.len() == 28u64
+        // The plan counts 19 CLI cases: `history-empty` exercises a cut flag.
+        let kept: u64 = 0u64
+        let dumped: u64 = 0u64
+        for i in 0u64..cases.len() {
+            let case = cases[i]
+            let id = burngolden.text(case, "id")
+            if id != "history-empty" {
+                kept = kept + 1u64
+                let argv = case.get("argv") ?? .Null
+                if d_is_json(argv) {
+                    let at = (argv.at(1u64) ?? .Null).as_str() ?? ""
+                    let db = ((case.get("env") ?? .Null).get("AI_PACE_OPENCODE_DB") ?? .Null).as_str() ?? ""
+                    let index: u64 = 0u64
+                    let found: u64 = 0u64
+                    for k in 0u64..states.len() {
+                        if burngolden.text(states[k], "at") == at && d_db_path(states[k]) == db {
+                            index = k
+                            found = found + 1u64
+                        }
+                    }
+                    if found != 1u64 {
+                        std.test.fail_msg("case ${id}: ${found} state cases match ${at} ${db}")
+                    }
+                    let state_id = burngolden.text(states[index], "id")
+                    let quota = states[index].get("quota") ?? .Null
+                    let state = d_state(states, state_id)?
+                    // `tests/golden_cli.rs::cache_status` seeds the cached catalog, so
+                    // the CLI state reports `source: "cache"` while the state case was
+                    // recorded live. Everything else in `rolling-throttled` matches.
+                    state.free_flash.source = "cache"
+                    let got = python_json_dumps(python_state_value(state, quota))
+                    let stdout = burngolden.text(case, "stdout")
+                    if !std.text.ends_with(stdout, "\n") {
+                        std.test.fail_msg("case ${id}: stdout does not end with a newline")
+                    }
+                    let want = stdout[0u64..stdout.len() - 1u64].clone()
+                    let mismatch = d_diff(got, want)
+                    std.test.assert_eq("case ${id}: python_json_dumps ${mismatch}", mismatch, "")
+                    dumped = dumped + 1u64
+                }
+            }
+        }
+        assert kept == 19u64
+        assert dumped == 1u64
+    }
+}
+
+test "python_state_value_writes_python_key_order" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let case = d_case(cases, "rolling-throttled")?
+        let state = d_state(cases, "rolling-throttled")?
+        let value = python_state_value(state, case.get("quota") ?? .Null)
+        let kimi = value.get("kimi_bench") ?? .Null
+        std.test.assert_eq(
+            "rates_usd_per_million keys",
+            d_keys(kimi.get("rates_usd_per_million") ?? .Null),
+            "input,cache_read,output,cache_write",
+        )
+        let minimax = kimi.get("minimax") ?? .Null
+        std.test.assert_eq(
+            "minimax rates_usd_per_million keys",
+            d_keys(minimax.get("rates_usd_per_million") ?? .Null),
+            "input,cache_read,output,cache_write",
+        )
+        let plans = kimi.get("plans") ?? .Null
+        std.test.assert_eq(
+            "plan keys",
+            d_keys(plans.get("go") ?? .Null),
+            "name,monthly_usd,cad_monthly,monthly_pool_usd,weekly_pool_usd,five_hour_pool_usd,daily_ceiling_usd,monthly_requests,weekly_requests,five_hour_requests,upgrade_cad,windows,replay",
+        )
+        let go = plans.get("go") ?? .Null
+        std.test.assert_eq(
+            "plan window keys",
+            d_keys((go.get("windows") ?? .Null).get("5h") ?? .Null),
+            "pool_usd,remaining_pct,remaining_usd,token_headroom_m,remaining_requests,sessions",
+        )
+        std.test.assert_eq(
+            "kimi replay keys",
+            d_keys(go.get("replay") ?? .Null),
+            "copies_per_month_100pct_kimi,copies_per_month_hybrid,usable_m_tokens_per_cad_kimi,usable_m_tokens_per_cad_hybrid",
+        )
+        let minimax_go = (minimax.get("plans") ?? .Null).get("go") ?? .Null
+        std.test.assert_eq(
+            "minimax replay keys",
+            d_keys(minimax_go.get("replay") ?? .Null),
+            "copies_per_month_100pct_minimax,copies_per_month_hybrid,usable_m_tokens_per_cad_minimax,usable_m_tokens_per_cad_hybrid",
+        )
+        std.test.assert_eq(
+            "zen_free quota keys",
+            d_keys((value.get("zen_free") ?? .Null).get("quota") ?? .Null),
+            "steps_24h,tokens_24h,hits_24h,exhausted,checked,track,limit_estimate,buffer_tokens_30m,buffer_steps_30m,buffer_reached,buffer_until,buffer_until_iso,reason",
+        )
+        std.test.assert_eq(
+            "free_flash keys",
+            d_keys(value.get("free_flash") ?? .Null),
+            "enabled,reason,limits,source,quota",
+        )
+        let lanes = value.get("lanes") ?? .Null
+        std.test.assert_eq(
+            "claude lane window keys",
+            d_keys(((d_lane(lanes, "claude").get("windows") ?? .Null).at(0u64) ?? .Null)),
+            "id,label,remaining_pct,resets_in,resets_in_seconds,resets_at,days_left,sustain_pct_day,sustain_abs_day,unit,burn_multiple,pool,resets_ts,status",
+        )
+        std.test.assert_eq(
+            "opendesign lane window keys",
+            d_keys(((d_lane(lanes, "opendesign").get("windows") ?? .Null).at(0u64) ?? .Null)),
+            "id,label,remaining_pct,resets_in,resets_in_seconds,resets_at,days_left,sustain_pct_day,sustain_abs_day,unit,burn_multiple,pool,resets_ts,status,pace_source,local_spend_usd,manual_check",
+        )
+    }
+}
+
+test "python_state_value_keeps_quota_burn_multiple_integers" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let case = d_case(cases, "rolling-throttled")?
+        let quota = case.get("quota") ?? .Null
+        let state = d_state(cases, "rolling-throttled")?
+        let value = python_state_value(state.clone(), quota)
+        let lanes = value.get("lanes") ?? .Null
+        // Python's `window_metric` copies `pace.burnMultiple` verbatim, so quota
+        // integer `0` stays `0` while `3.5` stays a float.
+        std.test.assert_eq("claude 5h burn_multiple", d_burn(lanes, "claude", 0u64), "0")
+        std.test.assert_eq("zai 7d burn_multiple", d_burn(lanes, "zai", 0u64), "3.5")
+        let unrepaired = python_state_value(state, .Null)
+        std.test.assert_eq(
+            "claude 5h burn_multiple without quota",
+            d_burn(unrepaired.get("lanes") ?? .Null, "claude", 0u64),
+            "0.0",
+        )
+    }
+}
+
+test "python_json_dumps_uses_python_number_and_string_forms" {
+    provide { std.sys.Host } {
+        let value = std.json.object()
+        value.push("small", std.json.Value.from_f64(1e-5))
+        value.push("large", std.json.Value.from_f64(1e16))
+        value.push("trillion", std.json.Value.from_f64(1e15))
+        value.push("tiny", std.json.Value.from_f64(1e-4))
+        value.push("negzero", std.json.Value.from_f64(std.f64.copysign(0.0, -1.0)))
+        value.push("hundred", std.json.Value.from_f64(100.0))
+        value.push("third", std.json.Value.from_f64(1.0 / 3.0))
+        value.push("wide", std.json.Value.from_f64(123456789012345680.0))
+        value.push("zero", std.json.Value.Number { value: std.json.Number { text: "0" } })
+        value.push("bigint", std.json.Value.Number { value: std.json.Number { text: "18446744073709551616" } })
+        let items = std.buf.new<std.json.Value>()
+        items.push(std.json.Value.from_f64(1e-5))
+        items.push(std.json.Value.from_f64(1e16))
+        items.push(std.json.Value.from_f64(std.f64.copysign(0.0, -1.0)))
+        value.push("items", std.json.Value.List { items: items })
+        value.push("empty_list", std.json.Value.List { items: std.buf.new<std.json.Value>() })
+        value.push("empty_object", std.json.object().finish())
+        value.push("dash", std.json.Value.Str { value: "a\u{2014}b" })
+        value.push("control", std.json.Value.Str { value: "a\u{1}b" })
+        let lines: Vec<str> = [
+            "{",
+            "  \"small\": 1e-05,",
+            "  \"large\": 1e+16,",
+            "  \"trillion\": 1000000000000000.0,",
+            "  \"tiny\": 0.0001,",
+            "  \"negzero\": -0.0,",
+            "  \"hundred\": 100.0,",
+            "  \"third\": 0.3333333333333333,",
+            "  \"wide\": 1.2345678901234568e+17,",
+            "  \"zero\": 0,",
+            "  \"bigint\": 18446744073709551616,",
+            "  \"items\": [",
+            "    1e-05,",
+            "    1e+16,",
+            "    -0.0",
+            "  ],",
+            "  \"empty_list\": [],",
+            "  \"empty_object\": {},",
+            "  \"dash\": \"a\\u2014b\",",
+            "  \"control\": \"a\\u0001b\"",
+            "}",
+        ]
+        let want: str = ""
+        for i in 0u64..lines.len() {
+            if i > 0u64 { want.push("\n") }
+            want.push(lines[i])
+        }
+        std.test.assert_eq("python number and string forms", python_json_dumps(value.finish()), want)
+    }
+}
