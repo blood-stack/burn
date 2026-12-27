@@ -1,8 +1,306 @@
 /// The wide table, and the choice between table and cards.
+///
+/// Ports `render_wide` and `render` from `src/render/mod.rs`. Row assembly,
+/// the formatters, colours and the bench block belong to `rows`, `text`,
+/// `style` and `bench_render`; this file only aligns and paints the table.
 namespace burncore
+
+/// Python's `render_wide` heads: two lines, the second blank except `Pace`.
+priv const HEADS: [(str, str); 8] = [
+    ("Lane", ""),
+    ("Best for", ""),
+    ("Use now", ""),
+    ("Left", ""),
+    ("Resets", ""),
+    ("Pace", "tok/24h"),
+    ("Burn", ""),
+    ("Status", ""),
+]
+
+/// Python `FIRE`.
+priv const FIRE: str = "\u{1f525}"
+
+/// Python `advance`: plain ASCII first, then the `deepseek` abbreviations.
+priv fn advance(line: str, plain: bool) -> str { abbrev_ds(asc(line, plain)) }
+
+/// Every line of a cell, advanced.
+priv fn advance_lines(lines: Vec<str>, plain: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() { out.push(advance(lines[i].clone(), plain)) }
+    out
+}
+
+/// A one-line cell.
+priv fn one_cell(move text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(text)
+    out
+}
+
+/// `specs[index][line]`, or `""` past the end.
+priv fn cell_line(specs: Vec<Vec<str>>, index: u64, line: u64) -> str {
+    if index >= specs.len() || line >= specs[index].len() { return "" }
+    specs[index][line].clone()
+}
+
+/// Rust `rate_burns.get(line).copied().flatten()`, with the empty-list `[None]`.
+priv fn burn_at(row: TableRow, line: u64) -> Option<f64> {
+    if line >= row.rate_burns.len() { return .None }
+    row.rate_burns[line]
+}
+
+/// Rust `burn.or(fallback)`.
+priv fn burn_or(burn: Option<f64>, fallback: Option<f64>) -> Option<f64> {
+    match burn {
+        .Some(value) => .Some(value),
+        .None => fallback,
+    }
+}
+
+/// The widest text of each of the eight columns, heads included.
+priv fn natural_widths(cells: Vec<Vec<Vec<str>>>) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    for index in 0u64..8u64 {
+        let widest: u64 = dwidth(HEADS[index].0)
+        let second = dwidth(HEADS[index].1)
+        if second > widest { widest = second }
+        for r in 0u64..cells.len() {
+            for l in 0u64..cells[r][index].len() {
+                let width = dwidth(cells[r][index][l].clone())
+                if width > widest { widest = width }
+            }
+        }
+        widths.push(widest)
+    }
+    widths
+}
+
+/// The longest visible line of a rendered frame, ANSI stripped.
+priv fn longest_line(rendered: str) -> u64 {
+    let lines = std.text.split(rendered, "\n")
+    let longest: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let width = dwidth(strip_ansi(lines[i].clone()))
+        if width > longest { longest = width }
+    }
+    longest
+}
 
 /// `min_widths` holds column widths to keep: empty means none. It is updated to the widths used, so
 /// passing it back stops columns from shrinking. A different column count resets it.
-pub fn render_wide(state: State, plain: bool, color: bool, details: bool, debug: bool, compact: bool, mut min_widths: Vec<u64>) -> str { unported() }
+pub fn render_wide(state: State, plain: bool, color: bool, details: bool, debug: bool, compact: bool, mut min_widths: Vec<u64>) -> str {
+    let box_char: str = if plain { "-" } else { "\u{2500}" }
+    let gap: str = if compact { " " } else { "  " }
+    let out: Vec<str> = []
 
-pub fn render(state: State, plain: bool, color: bool, details: bool, debug: bool, width: Option<u64>, mut min_widths: Vec<u64>) -> str { unported() }
+    let alerts: Vec<Warning> = []
+    for i in 0u64..state.warnings.len() {
+        if !state.warnings[i].text.starts_with("THROTTLE ") { alerts.push(state.warnings[i].clone()) }
+    }
+    if !alerts.is_empty() {
+        out.push(paint("${icon("\u{26a0}\u{fe0f}", "!", plain)} Critical", .Some("bold"), plain, color))
+        let glyph = icon("\u{26a0}\u{fe0f}", "!", plain)
+        for i in 0u64..alerts.len() {
+            let body = pad(glyph, 2u64, false)
+            body.push(" ")
+            body.push(alerts[i].text.clone())
+            out.push("  ${paint(body, .Some("yellow"), plain, color)}")
+        }
+        out.push("")
+    }
+
+    let assembled = assemble_rows(state, debug)
+    let cells: Vec<Vec<Vec<str>>> = []
+    for i in 0u64..assembled.all_rows.len() {
+        let row = match assembled.all_rows[i].clone() {
+            .Row(value) => value,
+            .Divider(_) => continue,
+        }
+        let specs: Vec<Vec<str>> = []
+        specs.push(one_cell(advance(row.name, plain)))
+        specs.push(advance_lines(row.best, plain))
+        specs.push(advance_lines(row.use_now, plain))
+        specs.push(advance_lines(row.left, plain))
+        specs.push(advance_lines(row.resets, plain))
+        specs.push(advance_lines(row.pace, plain))
+        specs.push(advance_lines(row.rate, plain))
+        specs.push(one_cell(status_text(row.status)))
+        cells.push(specs)
+    }
+
+    let widths = natural_widths(cells)
+    if min_widths.len() == widths.len() {
+        for i in 0u64..widths.len() {
+            if min_widths[i] > widths[i] { widths[i] = min_widths[i] }
+        }
+    }
+    min_widths.clear()
+    for i in 0u64..widths.len() { min_widths.push(widths[i]) }
+
+    let left_values: Vec<f64> = []
+    let burn_values: Vec<f64> = []
+    let reset_values: Vec<f64> = []
+    for r in 0u64..cells.len() {
+        for l in 0u64..cells[r][3].len() {
+            match cell_pct(cells[r][3][l].clone()) {
+                .Some(value) => left_values.push(value)
+                .None => {}
+            }
+        }
+        for l in 0u64..cells[r][6].len() {
+            match cell_pct(cells[r][6][l].clone()) {
+                .Some(value) => burn_values.push(value)
+                .None => {}
+            }
+        }
+        for l in 0u64..cells[r][4].len() {
+            match cell_duration_hours(cells[r][4][l].clone()) {
+                .Some(value) => reset_values.push(value)
+                .None => {}
+            }
+        }
+    }
+    let (left_lo, left_hi) = span_of(left_values)
+    let (burn_lo, burn_hi) = span_of(burn_values)
+    let (reset_lo, reset_hi) = span_of(reset_values)
+
+    for line_index in 0u64..2u64 {
+        let line: str = "  "
+        for index in 0u64..8u64 {
+            if index > 0u64 { line.push(gap) }
+            let head = if line_index == 0u64 { HEADS[index].0 } else { HEADS[index].1 }
+            line.push(pad(head, widths[index], false))
+        }
+        out.push(paint(line.trim_end(), .Some("dim"), plain, color))
+    }
+
+    let divider: str = "  "
+    for index in 0u64..8u64 {
+        if index > 0u64 { divider.push(gap) }
+        divider.push(std.text.repeat(box_char, widths[index]))
+    }
+    out.push(paint(divider, .Some("dim"), plain, color))
+
+    let divider_width: u64 = 0u64
+    for index in 0u64..8u64 { divider_width = divider_width + widths[index] }
+    divider_width = divider_width + gap.len * 7u64
+
+    let cell_at: u64 = 0u64
+    for i in 0u64..assembled.all_rows.len() {
+        let item = assembled.all_rows[i].clone()
+        match item {
+            .Divider(section) => {
+                let label = " ${icon(FIRE, "!", plain)} Back off ${box_char} ${section} "
+                let label_width = dwidth(label.clone())
+                let remaining = if divider_width > label_width { divider_width - label_width } else { 0u64 }
+                let left_dash = remaining / 2u64
+                let right_dash = remaining - left_dash
+                let body = std.text.repeat(box_char, left_dash)
+                body.push(label)
+                body.push(std.text.repeat(box_char, right_dash))
+                out.push("  ${paint(body, .Some("red"), plain, color)}")
+                continue
+            }
+            .Row(row) => {
+                let specs = cells[cell_at].clone()
+                cell_at = cell_at + 1u64
+                let left_style: str = if row.left_min >= 50.0 {
+                    "green"
+                } else if row.left_min >= 20.0 {
+                    "yellow"
+                } else {
+                    "red"
+                }
+                let status_style = status_color(row.status)
+                let row_height: u64 = 0u64
+                for k in 0u64..specs.len() {
+                    if specs[k].len() > row_height { row_height = specs[k].len() }
+                }
+                for line_index in 0u64..row_height {
+                    let line_cells: Vec<str> = []
+                    for index in 0u64..8u64 {
+                        let text = cell_line(specs, index, line_index)
+                        let visible = dwidth(text.clone())
+                        let pad_len = if widths[index] > visible { widths[index] - visible } else { 0u64 }
+                        let padding = std.text.repeat(" ", pad_len)
+                        let style: Option<str> = if !plain && color && text.len > 0u64 {
+                            let burn = burn_at(row, line_index)
+                            if index == 3u64 {
+                                scale_style(cell_pct(text.clone()), left_lo, left_hi, .Some(left_style.clone()))
+                            } else if index == 4u64 {
+                                scale_style(cell_duration_hours(text.clone()), reset_lo, reset_hi, .None)
+                            } else if index == 5u64 {
+                                pace_cell_color(text.clone(), burn_or(burn, row.pace_burn))
+                            } else if index == 6u64 {
+                                scale_style(cell_pct(text.clone()), burn_lo, burn_hi, pace_color(burn))
+                            } else if index == 7u64 {
+                                status_style.clone()
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                        let painted: str = match style {
+                            .Some(name) => {
+                                let cell = paint(text.clone(), .Some(name), plain, color)
+                                cell.push(padding)
+                                cell
+                            }
+                            .None => {
+                                let cell = text.clone()
+                                cell.push(padding)
+                                cell
+                            }
+                        }
+                        line_cells.push(painted)
+                    }
+                    let line: str = "  "
+                    line.push(std.text.join(line_cells, gap))
+                    out.push(line.trim_end())
+                }
+            }
+        }
+    }
+
+    if details {
+        out.push("")
+        out.push(paint("Details", .Some("bold"), plain, color))
+        let lines = detail_lines(state)
+        for i in 0u64..lines.len() { out.push(lines[i].clone()) }
+    }
+
+    if debug {
+        let kimi_lines = render_kimi(state, false, plain, color, { text, style => paint(text, style, plain, color) })
+        if !kimi_lines.is_empty() {
+            out.push("")
+            for i in 0u64..kimi_lines.len() { out.push(kimi_lines[i].clone()) }
+        }
+    }
+
+    let text = abbrev_ds(std.text.join(out, "\n"))
+    if color && !plain {
+        let lines = std.text.split(text, "\n")
+        let painted: Vec<str> = []
+        for i in 0u64..lines.len() { painted.push("${TERMINAL_BASE}${lines[i]}${TERMINAL_RESET}") }
+        return std.text.join(painted, "\n")
+    }
+    text
+}
+
+pub fn render(state: State, plain: bool, color: bool, details: bool, debug: bool, width: Option<u64>, mut min_widths: Vec<u64>) -> str {
+    let text = render_wide(state, plain, color, details, debug, false, mut min_widths)
+    let limit = match width {
+        .Some(value) => {
+            if value == 0u64 { return text }
+            value
+        }
+        .None => return text,
+    }
+    if longest_line(text.clone()) > limit {
+        let compact = render_wide(state, plain, color, details, debug, true, mut min_widths)
+        if longest_line(compact.clone()) <= limit { return compact }
+        return render_mobile(state, limit, plain, color, details, debug)
+    }
+    text
+}

@@ -1,0 +1,179 @@
+/// `core/render.blood` parity with `src/render/mod.rs` and the Python
+/// `render_wide` / `render` output recorded in `tests/golden/render_cases.jsonl`
+/// (Rust `render_matches_every_golden_case`, `tests/golden_render.rs`).
+/// Reads only the committed fixtures.
+namespace burncore
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn rw_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id {
+            let body = cases[i].get("state") ?? .Null
+            return std.json.decode<State>(body.encode())?
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden state $id", found: .Missing }
+}
+
+/// A boolean member of a render case, defaulting to `false`.
+priv fn rw_bool(case: std.json.Value, key: str) -> bool {
+    match case.get(key) ?? .Null {
+        .Bool(b) => b
+        _ => false
+    }
+}
+
+/// A number member of a render case, defaulting to `0`.
+priv fn rw_u64(case: std.json.Value, key: str) -> u64 {
+    match case.get(key) ?? .Null {
+        .Number(n) => std.text.parse_u64(n.text) ?? 0u64
+        _ => 0u64
+    }
+}
+
+/// The first line that differs, for a readable failure.
+priv fn rw_diff(got: str, want: str) -> str {
+    let got_lines = std.text.split(got, "\n")
+    let want_lines = std.text.split(want, "\n")
+    let shorter: u64 = if got_lines.len() < want_lines.len() { got_lines.len() } else { want_lines.len() }
+    for i in 0u64..shorter {
+        if got_lines[i] != want_lines[i] {
+            return "line ${i + 1u64}: got <${got_lines[i]}> want <${want_lines[i]}>"
+        }
+    }
+    if got_lines.len() != want_lines.len() {
+        return "line count: got ${got_lines.len()} want ${want_lines.len()}"
+    }
+    "identical"
+}
+
+/// The cell widths of the table rule: the all-dash line, split on the two-space
+/// gap. Plain output, so the rule is ASCII and carries no colour.
+priv fn rw_rule_widths(rendered: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lines = std.text.split(rendered, "\n")
+    for i in 0u64..lines.len() {
+        let body = lines[i].trim_end()
+        if body.len < 3u64 || !body.starts_with("  ") { continue }
+        let text = body[2u64..body.len].clone()
+        let dashes = true
+        for k in 0u64..text.len {
+            let b = text.byte(k)
+            if b != 45u8 && b != 32u8 { dashes = false }
+        }
+        if !dashes { continue }
+        let parts = std.text.split(text, "  ")
+        for k in 0u64..parts.len() { out.push(dwidth(parts[k].clone())) }
+        return out
+    }
+    out
+}
+
+/// Every `wide` case byte for byte with an empty `min_widths`; the plan counts
+/// 224 of the 952 render cases.
+test "render_wide_matches_every_golden_case" {
+    provide { std.sys.Host } {
+        let states = burngolden.lines("state_cases.jsonl")?
+        assert states.len() == 28u64
+        let cases = burngolden.lines("render_cases.jsonl")?
+        assert cases.len() == 952u64
+        let checked: u64 = 0u64
+        for i in 0u64..cases.len() {
+            if burngolden.text(cases[i], "kind") != "wide" { continue }
+            let id = burngolden.text(cases[i], "id")
+            let state = rw_state(states, burngolden.text(cases[i], "state"))?
+            let mins: Vec<u64> = []
+            let got = render_wide(
+                state,
+                rw_bool(cases[i], "plain"),
+                rw_bool(cases[i], "color"),
+                rw_bool(cases[i], "details"),
+                rw_bool(cases[i], "debug"),
+                false,
+                mut mins,
+            )
+            let want = burngolden.text(cases[i], "expected")
+            if got != want {
+                std.test.fail_msg("wide $id: ${rw_diff(got, want)}")
+            }
+            std.test.assert_eq("wide $id", got, want)
+            checked = checked + 1u64
+        }
+        assert checked == 224u64
+    }
+}
+
+/// Every `render` case byte for byte: the wide table when it fits, the compact
+/// table next, then the phone cards. The plan counts 672 of the 952 cases.
+test "render_matches_every_golden_case" {
+    provide { std.sys.Host } {
+        let states = burngolden.lines("state_cases.jsonl")?
+        assert states.len() == 28u64
+        let cases = burngolden.lines("render_cases.jsonl")?
+        assert cases.len() == 952u64
+        let checked: u64 = 0u64
+        for i in 0u64..cases.len() {
+            if burngolden.text(cases[i], "kind") != "render" { continue }
+            let id = burngolden.text(cases[i], "id")
+            let state = rw_state(states, burngolden.text(cases[i], "state"))?
+            let width_number = rw_u64(cases[i], "width")
+            let width: Option<u64> = if width_number == 0u64 { .None } else { .Some(width_number) }
+            let mins: Vec<u64> = []
+            let got = render(
+                state,
+                rw_bool(cases[i], "plain"),
+                rw_bool(cases[i], "color"),
+                rw_bool(cases[i], "details"),
+                rw_bool(cases[i], "debug"),
+                width,
+                mut mins,
+            )
+            let want = burngolden.text(cases[i], "expected")
+            if got != want {
+                std.test.fail_msg("render $id: ${rw_diff(got, want)}")
+            }
+            std.test.assert_eq("render $id", got, want)
+            checked = checked + 1u64
+        }
+        assert checked == 672u64
+    }
+}
+
+/// `min_widths` starts empty, reports the widths used, keeps a pinned column from
+/// shrinking, and a different column count resets it.
+test "wide_widths_never_shrink_with_min_widths" {
+    provide { std.sys.Host } {
+        let states = burngolden.lines("state_cases.jsonl")?
+        let state = rw_state(states, "rolling-throttled")?
+        let mins: Vec<u64> = []
+        let first = render_wide(state.clone(), true, false, false, false, false, mut mins)
+        let natural = rw_rule_widths(first.clone())
+        assert natural.len() == 8u64
+        assert mins.len() == 8u64
+        for i in 0u64..8u64 { assert mins[i] == natural[i] }
+
+        let kept: Vec<u64> = []
+        for i in 0u64..8u64 {
+            if i == 0u64 || i == 4u64 { kept.push(natural[i] + 3u64) } else { kept.push(natural[i]) }
+        }
+        let before: Vec<u64> = []
+        for i in 0u64..8u64 { before.push(kept[i]) }
+        let grown = render_wide(state.clone(), true, false, false, false, false, mut kept)
+        let grown_widths = rw_rule_widths(grown)
+        assert kept.len() == 8u64
+        for i in 0u64..8u64 { assert kept[i] == before[i] }
+        for i in 0u64..8u64 {
+            assert grown_widths[i] >= before[i]
+            if i == 0u64 || i == 4u64 { assert grown_widths[i] > natural[i] }
+        }
+
+        let three: Vec<u64> = []
+        three.push(60u64)
+        three.push(60u64)
+        three.push(60u64)
+        let reset = render_wide(state, true, false, false, false, false, mut three)
+        let reset_widths = rw_rule_widths(reset)
+        assert three.len() == 8u64
+        for i in 0u64..8u64 { assert reset_widths[i] == natural[i] }
+    }
+}
