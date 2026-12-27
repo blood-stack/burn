@@ -1,0 +1,6 @@
+/// Wrapping for phone cards.
+namespace burncore
+
+pub fn wrap_text(text: str, width: u64, indent: str) -> Vec<str> { unported() }
+
+pub fn wrap_tokens(tokens: [str], width: u64, indent: str, cont_indent: str, sep: str) -> Vec<str> { unported() }

@@ -1,0 +1,21 @@
+/// The free Flash catalog and quota verdict.
+namespace burncore
+
+pub const FREE_FLASH_MODEL_ID: str = "deepseek-v4.1-flash-free"
+
+pub const FREE_FLASH_CATALOG_URL: str = "https://opencode.ai/zen/v1/models"
+
+pub fn detect_free_quota_from_rows(now: f64, rows: UsageRows) -> FlashQuota { unported() }
+
+/// The verdict when the database cannot be read. `class` is Python's exception class name.
+pub fn detect_free_quota_unreadable(now: f64, class: str) -> FlashQuota { unported() }
+
+/// Whether the guard needs a fresh catalog: no override is set and `cached` is absent or over 6 h old.
+pub fn catalog_due(now: f64, override_value: str, cached: Option<std.json.Value>) -> bool { unported() }
+
+/// `store` is the new `free-flash.json` document when a fetch succeeded.
+pub struct FlashGuard { flash: FreeFlash, store: Option<std.json.Value> }
+
+/// `cached` is the parsed `free-flash.json`. `fetched` is the catalog text or the fetch error text, and is
+/// read only when `catalog_due` says so. `quota` is one of the two `detect_*` results.
+pub fn free_flash_guard(now: f64, override_value: str, cached: Option<std.json.Value>, fetched: Result<str, str>, quota: FlashQuota) -> FlashGuard { unported() }

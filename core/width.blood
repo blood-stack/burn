@@ -1,0 +1,6 @@
+/// Terminal column widths, from Python's `wcwidth` table.
+namespace burncore
+
+pub fn dwidth(text: str) -> u64 { unported() }
+
+pub fn pad(text: str, width: u64, right: bool) -> str { unported() }

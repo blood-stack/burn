@@ -1,0 +1,34 @@
+/// The comparator must catch every kind of difference it is trusted with.
+namespace burngolden
+
+priv fn diff(a: str, b: str) -> Option<str> fails { std.json.Bad } {
+    json_diff(std.json.Value.parse(a)?, std.json.Value.parse(b)?)
+}
+
+test "numbers match by value and not by spelling" {
+    assert diff("1", "1.0")? is .None
+    assert diff("0.1", "0.10000000000000001")? is .None
+    assert diff("1", "1.001")? == .Some("/")
+    assert diff("1", "\"1\"")? == .Some("/")
+}
+
+test "objects compare by key set in any order" {
+    assert diff(r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#)? is .None
+    assert diff(r#"{"a":1}"#, r#"{"a":1,"b":null}"#)? == .Some("/b")
+    assert diff(r#"{"a":1,"b":null}"#, r#"{"a":1}"#)? == .Some("/b")
+}
+
+test "the first nested difference is named by pointer" {
+    assert diff(r#"{"a":[1,{"x":"p"}]}"#, r#"{"a":[1,{"x":"q"}]}"#)? == .Some("/a/1/x")
+    assert diff("[1,2]", "[1]")? == .Some("/")
+}
+
+test "every committed fixture file loads with its known case count" {
+    provide { std.sys.Host } {
+        assert lines("state_cases.jsonl")?.len() == 28
+        assert lines("render_cases.jsonl")?.len() == 952
+        assert lines("usage_cases.jsonl")?.len() == 30
+        assert lines("watch_cases.jsonl")?.len() == 2
+        assert lines("cli_cases.jsonl")?.len() == 20
+    }
+}

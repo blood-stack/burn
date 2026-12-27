@@ -1,0 +1,6 @@
+/// Eases lane numbers between two readings.
+namespace burncore
+
+/// `new` with each lane and window number moved from `old` by `t` in 0..=1. Lanes and windows pair by
+/// provider and id; one without a partner is taken from `new` unchanged.
+pub fn mix(old: State, new: State, t: f64) -> State { unported() }

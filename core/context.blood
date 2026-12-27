@@ -1,0 +1,6 @@
+/// Routing text for agent prompts.
+namespace burncore
+
+pub fn context_block(state: State) -> str { unported() }
+
+pub fn for_harness(state: State, harness: str) -> str fails { BurnError } { unported() }

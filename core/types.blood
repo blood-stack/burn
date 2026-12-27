@@ -1,0 +1,709 @@
+/// The JSON state and loader shapes of Python `ai-pace`, field for field.
+///
+/// Field order is not the output order: `dumps.blood` writes Python's key order.
+namespace burncore
+
+pub const GO_FLASH: str = "opencode-go/deepseek-v4.1-flash"
+pub const FREE_FLASH: str = "opencode/deepseek-v4.1-flash-free"
+pub const FREE_VISION: str = "opencode/nemotron-3.5-super-vl-free"
+pub const OPENDESIGN_ECO: str = "opendesign/deepseek-v4.1-flash-eco"
+pub const OPENDESIGN_POOL_7D_USD: f64 = 74.0
+pub const ZAI: str = "zai-coding-plan/glm-5.4"
+pub const KIMI_MODEL: str = "opencode-go/kimi-k3.1-pro"
+pub const MINIMAX_M4: str = "opencode-go/minimax-m4"
+
+/// Token counters used by workload and usage rows.
+@derive(std.Json, Copy)
+pub struct Tokens {
+    input: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+    reasoning: i64,
+}
+
+/// One SQL `LIKE` probe over raw `session_message` data.
+@derive(std.Json, Copy)
+pub struct RawFlags {
+    /// `lower(data) like '%free usage limit%'`
+    free_usage_limit: bool,
+    /// `data like '%FreeLimit%'`
+    free_limit: bool,
+    /// `data like '%FreeUsageLimit%'`
+    free_usage_limit_marker: bool,
+    /// `data like '%kimi-k3.1-pro%'`
+    kimi_k3_1_pro: bool,
+    /// `data like '%deepseek-v4.1-flash%'`
+    deepseek_v4_1_flash: bool,
+    /// `data like '%opendesign%'`
+    opendesign: bool,
+    /// `data like '%deepseek-v4.1-flash-free%'`
+    deepseek_v4_1_flash_free: bool,
+}
+
+/// A byte range in `UsageRows.arena`. `len == 0` means absent.
+@derive(Copy)
+pub struct Span {
+    at: u32,
+    len: u32,
+}
+
+/// One `session_message` row. Text lives in the arena, so a row is plain data.
+@derive(Copy)
+pub struct UsageRow {
+    id: Span,
+    created_ms: i64,
+    updated_ms: i64,
+    /// Index into `UsageRows.models`: `providerID/id`, or `?/?` when the row has no model object.
+    model: u32,
+    /// Token counters; zero when the row carries no `tokens` object.
+    tokens: Tokens,
+    /// True only when `data.tokens` is an object, so a reducer can skip rows Python skips.
+    tokens_present: bool,
+    cost: f64,
+    /// `data.finish` when it is a string.
+    finish: Span,
+    /// JSON text of `data.error`.
+    error: Span,
+    raw_flags: RawFlags,
+}
+
+/// Parsed rows, sorted by `created_ms`; equal times keep the order they were read in.
+pub struct UsageRows {
+    rows: Vec<UsageRow>,
+    models: Vec<str>,
+    arena: std.bytes.Bytes,
+}
+
+/// One priced message. In JSON it is Python's pair `[timestamp_seconds, cost_usd]`.
+@derive(Copy)
+pub struct Event {
+    ts: f64,
+    cost: f64,
+}
+
+impl std.Json for Event {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let pair: Vec<f64> = [x.ts, x.cost]
+        std.Json.to_json(pair, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Event fails { std.json.Bad } {
+        std.Json.from_json_at<Event>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Event fails { std.json.Bad } {
+        let start = at
+        let pair = std.Json.from_json_at<Vec<f64>>(bytes, mut at, depth)?
+        if pair.len() != 2 { fail std.json.Bad { at: start, field: .None, expected: "[ts, cost]", found: .Other } }
+        Event { ts: pair[0], cost: pair[1] }
+    }
+    fn absent() -> Event fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "[ts, cost]", found: .Missing }
+    }
+}
+
+/// `load_claude_usage` output.
+@derive(std.Json)
+pub struct ClaudeUsage {
+    available: bool,
+    events: Vec<Event>,
+}
+
+/// `_finish_spend` output for a model.
+@derive(std.Json)
+pub struct Spend {
+    tokens: Tokens,
+    steps: i64,
+    db_cost: f64,
+    total_tokens: i64,
+    cost_usd: f64,
+}
+
+/// One `24h` or `3d` workload window.
+@derive(std.Json)
+pub struct UsageWindow {
+    tokens: Tokens,
+    steps: i64,
+    models: Map<str, i64>,
+    total_tokens: i64,
+    kimi_cost_usd: f64,
+    minimax_cost_usd: f64,
+    deepseek_cost_usd: f64,
+    @std.Json(omit_empty: true)
+    hybrid_cost_usd: Option<f64>,
+    @std.Json(omit_empty: true)
+    hybrid_modeled: Option<bool>,
+    @std.Json(omit_empty: true)
+    hybrid_day_tokens: Option<i64>,
+    @std.Json(omit_empty: true)
+    hybrid_night_tokens: Option<i64>,
+}
+
+/// `load_opencode_workload` output.
+@derive(std.Json)
+pub struct Workload {
+    db_path: str,
+    available: bool,
+    windows: Map<str, UsageWindow>,
+    model_spend_24h: Map<str, Spend>,
+    kimi_spend: Option<Spend>,
+    error: Option<str>,
+}
+
+/// `load_go_flash_spend` output.
+@derive(std.Json)
+pub struct GoFlashUsage {
+    available: bool,
+    events: Vec<Event>,
+    error: Option<str>,
+}
+
+/// `load_opendesign_spend` output.
+@derive(std.Json)
+pub struct OpenDesignUsage {
+    available: bool,
+    events: Vec<Event>,
+    spend_7d: f64,
+    spend_7d_usd: f64,
+    error: Option<str>,
+}
+
+/// The `inputs` object of a Python golden case.
+@derive(std.Json)
+pub struct UsageData {
+    claude: ClaudeUsage,
+    @std.Json(rename: "opencode")
+    workload: Workload,
+    go_flash: GoFlashUsage,
+    opendesign: OpenDesignUsage,
+}
+
+/// Published free-tier model limits.
+@derive(std.Json)
+pub struct FlashLimits {
+    context: Option<i64>,
+    output: Option<i64>,
+    rate_limit: Option<str>,
+    promo: str,
+}
+
+/// Free Flash limit estimate from observed history.
+@derive(std.Json, Copy)
+pub struct LimitEstimate {
+    tokens_24h: i64,
+    steps_24h: i64,
+}
+
+/// `detect_free_quota` output.
+@derive(std.Json)
+pub struct FlashQuota {
+    steps_24h: i64,
+    tokens_24h: i64,
+    hits_24h: i64,
+    exhausted: bool,
+    checked: bool,
+    track: str,
+    reason: str,
+    limit_estimate: Option<LimitEstimate>,
+    buffer_tokens_30m: i64,
+    buffer_steps_30m: i64,
+    buffer_reached: bool,
+    buffer_until: Option<f64>,
+    buffer_until_iso: Option<str>,
+    @std.Json(omit_empty: true)
+    remaining_tokens: Option<i64>,
+    @std.Json(omit_empty: true)
+    remaining_steps: Option<i64>,
+    @std.Json(omit_empty: true)
+    last_hit_iso: Option<str>,
+    @std.Json(omit_empty: true)
+    until: Option<f64>,
+    @std.Json(omit_empty: true)
+    until_iso: Option<str>,
+    @std.Json(omit_empty: true)
+    retry_after_s: Option<f64>,
+    @std.Json(omit_empty: true)
+    source: Option<str>,
+}
+
+/// Free Flash guard state (`free_flash` in the state payload).
+@derive(std.Json)
+pub struct FreeFlash {
+    enabled: bool,
+    source: str,
+    @std.Json(omit_empty: true)
+    reason: Option<str>,
+    @std.Json(omit_empty: true)
+    limits: Option<FlashLimits>,
+    @std.Json(omit_empty: true)
+    quota: Option<FlashQuota>,
+    @std.Json(omit_empty: true)
+    catalog_source: Option<str>,
+}
+
+/// `free_pool_summary` output.
+@derive(std.Json)
+pub struct FreePool {
+    status: str,
+    model: str,
+    track: str,
+    limit_estimate: Option<LimitEstimate>,
+    remaining_tokens: Option<i64>,
+    remaining_steps: Option<i64>,
+    buffer_tokens_30m: i64,
+    buffer_steps_30m: i64,
+    buffer_reached: bool,
+    until_iso: Option<str>,
+    resets_in: Option<str>,
+    steps_24h: i64,
+    tokens_24h: i64,
+    hits_24h: i64,
+    checked: bool,
+    last_hit_iso: Option<str>,
+    reason: Option<str>,
+}
+
+/// `zen_free` block of the state payload.
+@derive(std.Json)
+pub struct ZenFree {
+    text: str,
+    vision: str,
+    cost: str,
+    limits: Option<FlashLimits>,
+    quota: Option<FlashQuota>,
+}
+
+/// Local spend summary for a lane.
+@derive(std.Json, Copy)
+pub struct LaneLocalSpend {
+    available: bool,
+    spend_7d_usd: f64,
+    pool_7d_usd: f64,
+    events: i64,
+    manual_check: bool,
+}
+
+/// One quota or local-spend window inside a lane.
+@derive(std.Json)
+pub struct LaneWindow {
+    id: str,
+    label: str,
+    remaining_pct: f64,
+    resets_in: str,
+    resets_in_seconds: Option<i64>,
+    resets_at: Option<str>,
+    days_left: Option<f64>,
+    sustain_pct_day: Option<f64>,
+    sustain_abs_day: Option<f64>,
+    unit: Option<str>,
+    burn_multiple: Option<f64>,
+    pool: Option<f64>,
+    resets_ts: Option<f64>,
+    status: str,
+    @std.Json(omit_empty: true)
+    local_spend_usd: Option<f64>,
+    @std.Json(omit_empty: true)
+    manual_check: Option<bool>,
+    @std.Json(omit_empty: true)
+    pace_source: Option<str>,
+    @std.Json(omit_empty: true)
+    spent: Option<str>,
+    @std.Json(omit_empty: true)
+    projected_remaining_pct: Option<f64>,
+}
+
+/// One provider lane.
+@derive(std.Json)
+pub struct Lane {
+    provider: str,
+    name: str,
+    available: bool,
+    windows: Vec<LaneWindow>,
+    status: str,
+    @std.Json(omit_empty: true)
+    exhausted_before_reset: Option<bool>,
+    @std.Json(omit_empty: true)
+    local_spend: Option<LaneLocalSpend>,
+}
+
+/// `codex` block.
+@derive(std.Json)
+pub struct Codex {
+    model: Option<str>,
+}
+
+/// Traffic-light thresholds in the state payload.
+@derive(std.Json, Copy)
+pub struct Thresholds {
+    zai_5h_rem_pct: i64,
+    zai_weekly_rem_pct: i64,
+    go_free_tier_below_monthly_pct: i64,
+    go_daily_burn_pct: f64,
+}
+
+/// `opencode_go` summary.
+@derive(std.Json)
+pub struct OpenCodeGo {
+    monthly_remaining_pct: Option<f64>,
+    daily_burn_pct: Option<f64>,
+    sustainable_pct_day: Option<f64>,
+    sustainable_usd_day: Option<f64>,
+    free_tier: bool,
+    throttled: bool,
+    interactive_model: str,
+}
+
+/// `opendesign` plan summary.
+@derive(std.Json)
+pub struct OpenDesign {
+    model: str,
+    role: str,
+    monthly_plan_usd: f64,
+    eco_pool_7d_usd: f64,
+    no_5h_rolling_cap: bool,
+    concurrency: i64,
+    top_credits_monthly_usd: f64,
+    top_credits_window_free: bool,
+    top_credits_separate_wallet: bool,
+    cost_first_month_usd: f64,
+    cost_first_month_cad_billed: f64,
+    cost_regular_usd: f64,
+    cost_regular_cad_billed: f64,
+    spend_7d_usd: f64,
+    pool_7d_usd: f64,
+    spend_source: str,
+    manual_check: bool,
+    recommended: bool,
+    reason: Option<str>,
+}
+
+/// Model rates in USD per million tokens.
+@derive(std.Json, Copy)
+pub struct Rates {
+    input: f64,
+    cache_read: f64,
+    cache_write: f64,
+    output: f64,
+}
+
+/// FX assumptions used by the benchmark.
+@derive(std.Json, Copy)
+pub struct Fx {
+    usd_cad: f64,
+    hst: f64,
+}
+
+/// One interactive session replay entry.
+@derive(std.Json)
+pub struct BenchSession {
+    label: str,
+    end_context_tokens: i64,
+    cost_usd: f64,
+}
+
+/// Quota remaining percentages keyed by window.
+@derive(std.Json, Copy)
+pub struct QuotaRemaining {
+    @std.Json(rename: "5h")
+    five_hour: Option<f64>,
+    @std.Json(rename: "7d")
+    seven_day: Option<f64>,
+    @std.Json(rename: "30d")
+    thirty_day: Option<f64>,
+}
+
+/// Kimi plan replay economics.
+@derive(std.Json, Copy)
+pub struct PlanReplayKimi {
+    usable_m_tokens_per_cad_hybrid: Option<f64>,
+    usable_m_tokens_per_cad_kimi: Option<f64>,
+    copies_per_month_hybrid: Option<f64>,
+    copies_per_month_100pct_kimi: Option<f64>,
+}
+
+/// MiniMax plan replay economics.
+@derive(std.Json, Copy)
+pub struct PlanReplayMinimax {
+    usable_m_tokens_per_cad_hybrid: Option<f64>,
+    usable_m_tokens_per_cad_minimax: Option<f64>,
+    copies_per_month_hybrid: Option<f64>,
+    copies_per_month_100pct_minimax: Option<f64>,
+}
+
+/// One plan window.
+@derive(std.Json)
+pub struct PlanWindow {
+    pool_usd: f64,
+    remaining_pct: Option<f64>,
+    remaining_requests: Option<i64>,
+    remaining_usd: Option<f64>,
+    token_headroom_m: Option<f64>,
+    sessions: Map<str, Option<i64>>,
+}
+
+/// `5h`, `7d` and `30d` plan windows.
+@derive(std.Json)
+pub struct PlanWindows {
+    @std.Json(rename: "5h")
+    five_hour: PlanWindow,
+    @std.Json(rename: "7d")
+    seven_day: PlanWindow,
+    @std.Json(rename: "30d")
+    thirty_day: PlanWindow,
+}
+
+/// One subscription plan in the benchmark; the replay shape depends on the
+/// provider the plan was priced for.
+@derive(std.Json)
+pub struct Plan<Replay> {
+    name: str,
+    monthly_usd: f64,
+    cad_monthly: f64,
+    daily_ceiling_usd: f64,
+    monthly_pool_usd: f64,
+    five_hour_pool_usd: f64,
+    weekly_pool_usd: f64,
+    monthly_requests: i64,
+    five_hour_requests: i64,
+    weekly_requests: i64,
+    upgrade_cad: Option<f64>,
+    replay: Replay,
+    windows: PlanWindows,
+}
+
+/// `go` and `go_plus` plans.
+@derive(std.Json)
+pub struct Plans<Replay> {
+    go: Plan<Replay>,
+    go_plus: Plan<Replay>,
+}
+
+/// MiniMax benchmark block.
+@derive(std.Json)
+pub struct MinimaxBench {
+    model: str,
+    rates_usd_per_million: Rates,
+    sessions: Vec<BenchSession>,
+    plans: Plans<PlanReplayMinimax>,
+}
+
+/// Benchmark guardrail thresholds.
+@derive(std.Json, Copy)
+pub struct GuardrailThresholds {
+    daily_burn_pct: f64,
+    rolling_24h_usd: RollingCaps,
+    five_hour_remaining_pct: i64,
+}
+
+/// Per-plan rolling 24h spend caps.
+@derive(std.Json, Copy)
+pub struct RollingCaps {
+    go: f64,
+    go_plus: f64,
+}
+
+/// Model guardrail output.
+@derive(std.Json)
+pub struct Guardrail {
+    triggered: bool,
+    spend_available: bool,
+    thresholds: GuardrailThresholds,
+    rolling_24h_spend_usd: Option<f64>,
+    daily_burn_pct: Option<f64>,
+    daily_burn_usd_go: Option<f64>,
+    daily_burn_usd_go_plus: Option<f64>,
+    five_hour_remaining_pct: Option<f64>,
+    reasons: Vec<str>,
+    switch_to: Vec<str>,
+    advice: str,
+}
+
+/// `3d` replay summary.
+@derive(std.Json)
+pub struct BenchmarkReplay {
+    period_days: i64,
+    blended_rate_kimi_usd_per_m: Option<f64>,
+    blended_rate_minimax_usd_per_m: Option<f64>,
+    blended_rate_hybrid_usd_per_m: Option<f64>,
+    cost_3d_kimi_usd: f64,
+    cost_3d_minimax_usd: f64,
+    cost_3d_deepseek_usd: f64,
+    cost_3d_hybrid_usd: f64,
+    hybrid_modeled: bool,
+    tokens_3d: i64,
+}
+
+/// `build_kimi_bench` output.
+@derive(std.Json)
+pub struct KimiBench {
+    primary_model: str,
+    model: str,
+    rates_usd_per_million: Rates,
+    deepseek_flash_rates_usd_per_million: Rates,
+    fx: Fx,
+    quota_remaining_pct: QuotaRemaining,
+    sessions: Vec<BenchSession>,
+    plans: Plans<PlanReplayKimi>,
+    minimax: MinimaxBench,
+    workload: Workload,
+    replay: BenchmarkReplay,
+    model_spend_24h: Map<str, Spend>,
+    kimi_spend_so_far: Option<Spend>,
+    guardrail: Guardrail,
+    minimax_guardrail: Guardrail,
+}
+
+/// Primary swarm role.
+@derive(std.Json)
+pub struct RolePrimarySwarm {
+    model: str,
+    role: str,
+    command: str,
+    recommended: bool,
+    reason: Option<str>,
+}
+
+/// Editor role.
+@derive(std.Json)
+pub struct RoleEditor {
+    model: str,
+    abbr: str,
+    command: str,
+}
+
+/// Planning role.
+@derive(std.Json)
+pub struct RolePlanning {
+    model: str,
+    command: str,
+}
+
+/// Vision role.
+@derive(std.Json)
+pub struct RoleVision {
+    model: str,
+    command: str,
+}
+
+/// Overflow role.
+@derive(std.Json)
+pub struct RoleOverflow {
+    model: str,
+    command: str,
+}
+
+/// `roles` block.
+@derive(std.Json)
+pub struct Roles {
+    primary_swarm: RolePrimarySwarm,
+    editor: RoleEditor,
+    planning: RolePlanning,
+    vision: RoleVision,
+    overflow: RoleOverflow,
+}
+
+/// Quick coding recommendation.
+@derive(std.Json)
+pub struct RecommendationEditor {
+    abbr: str,
+    model: str,
+}
+
+/// Feature slice recommendation.
+@derive(std.Json)
+pub struct RecommendationFeatureSlice {
+    model: str,
+    note: str,
+}
+
+/// Vision recommendation.
+@derive(std.Json)
+pub struct RecommendationVision {
+    model: str,
+    note: str,
+}
+
+/// Architecture recommendation.
+@derive(std.Json)
+pub struct RecommendationArchitecture {
+    model: str,
+}
+
+/// Firstmate recommendation.
+@derive(std.Json)
+pub struct RecommendationFirstmate {
+    text_model: str,
+    vision_model: str,
+    text_command: str,
+}
+
+/// Primary swarm recommendation.
+@derive(std.Json)
+pub struct RecommendationPrimarySwarm {
+    model: str,
+    recommended_model: str,
+    role: str,
+    recommended: bool,
+    reason: Option<str>,
+    note: str,
+}
+
+/// OpenDesign Go Plus recommendation.
+@derive(std.Json)
+pub struct RecommendationOpenDesignGoPlus {
+    model: str,
+    recommended: bool,
+    reason: Option<str>,
+}
+
+/// `recommendations` block.
+@derive(std.Json)
+pub struct Recommendations {
+    editor_quick_coding: RecommendationEditor,
+    feature_slice: RecommendationFeatureSlice,
+    vision: RecommendationVision,
+    architecture: RecommendationArchitecture,
+    firstmate: RecommendationFirstmate,
+    primary_swarm: RecommendationPrimarySwarm,
+    opendesign_go_plus: RecommendationOpenDesignGoPlus,
+}
+
+/// One dashboard warning.
+@derive(std.Json)
+pub struct Warning {
+    text: str,
+}
+
+/// The complete Python `build` state.
+@derive(std.Json)
+pub struct State {
+    schema_version: i64,
+    generated_at: str,
+    generated_ts: f64,
+    toronto: str,
+    zai_window: str,
+    zai_offpeak: bool,
+    zai_eligible: bool,
+    thresholds: Thresholds,
+    opencode_go: OpenCodeGo,
+    opendesign: OpenDesign,
+    kimi_bench: KimiBench,
+    codex: Codex,
+    lanes: Vec<Lane>,
+    zen_free: ZenFree,
+    free_flash: FreeFlash,
+    free_pool: FreePool,
+    roles: Roles,
+    recommendations: Recommendations,
+    warnings: Vec<Warning>,
+}
+
+/// One all-time Kimi row: its tokens and the cost the database recorded.
+@derive(std.Json, Copy)
+pub struct KimiEntry {
+    tokens: Tokens,
+    db_cost: f64,
+}
+
+/// A failure whose text is shown to the user after `burn: `.
+@derive(std.Show)
+pub struct BurnError { text: str }

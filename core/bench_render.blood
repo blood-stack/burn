@@ -1,0 +1,4 @@
+/// Text for the plan benchmark.
+namespace burncore
+
+pub fn render_kimi(state: State, detailed: bool, plain: bool, color: bool, paint_with: (str, Option<str>) -> str) -> Vec<str> { unported() }

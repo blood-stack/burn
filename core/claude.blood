@@ -1,0 +1,8 @@
+/// Claude Code transcript lines.
+namespace burncore
+
+/// `key` is `id:<json id>` or `fallback:<path>\0<json uuid>`, for first-wins deduplication.
+@derive(std.Json)
+pub struct ClaudeEvent { key: str, ts: f64, cost: f64 }
+
+pub fn parse_claude_line(path: str, line: str) -> Option<ClaudeEvent> { unported() }

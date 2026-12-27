@@ -1,0 +1,32 @@
+/// The warm usage cache: parsed rows in memory, saved as `usage-cache.bin`.
+namespace burn
+
+pub const SCHEMA: u32 = 1
+
+pub struct UsageCache {
+    db_path: str,
+    watermark_ms: i64,
+    reconciled_ms: i64,
+    kimi_checked_ms: i64,
+    rows: burncore.UsageRows,
+    kimi: Map<str, burncore.KimiEntry>,
+    /// Changed since the last save.
+    dirty: bool,
+    saved_ms: i64,
+}
+
+pub fn cache_path(paths: Paths) -> str { burncore.unported() }
+
+pub fn encode_cache(c: UsageCache) -> std.bytes.Bytes { burncore.unported() }
+
+/// `.None` for any malformed, truncated, older or foreign file.
+pub fn decode_cache(bytes: [u8], db_path: str) -> Option<UsageCache> { burncore.unported() }
+
+/// Loads the saved cache, or an empty one that the first `refresh` fills.
+pub fn open_cache(paths: Paths) -> UsageCache needs { std.sys.Fs } { burncore.unported() }
+
+/// Applies the database changes since the last call. An unreadable database changes nothing.
+pub fn UsageCache.refresh(mut c: UsageCache, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+
+/// Saves when dirty and either `force` or 60 s have passed since the last save.
+pub fn UsageCache.save(mut c: UsageCache, paths: Paths, now_ms: i64, force: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } { burncore.unported() }

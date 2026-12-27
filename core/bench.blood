@@ -1,0 +1,4 @@
+/// The Kimi and MiniMax plan benchmark.
+namespace burncore
+
+pub fn build_kimi_bench(now: f64, quota: std.json.Value, workload: Workload) -> KimiBench { unported() }

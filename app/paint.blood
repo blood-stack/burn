@@ -1,0 +1,15 @@
+/// Repaints only the lines that changed, one synchronized write per frame.
+namespace burn
+
+pub struct Painter { lines: Vec<str>, columns: u64, rows: u64 }
+
+pub fn Painter.new() -> Painter { burncore.unported() }
+
+/// Bytes that enter the alternate screen and hide the cursor.
+pub fn enter() -> str { burncore.unported() }
+
+/// Bytes that show the cursor and leave the alternate screen.
+pub fn leave() -> str { burncore.unported() }
+
+/// The bytes that turn the previous frame into `lines`; empty when nothing changed.
+pub fn Painter.frame(mut p: Painter, lines: [str], columns: u64, rows: u64) -> std.bytes.Bytes { burncore.unported() }

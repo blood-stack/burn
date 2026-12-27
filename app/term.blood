@@ -1,0 +1,9 @@
+/// Terminal size.
+namespace burn
+
+/// `(columns, rows)`: `COLUMNS` and `LINES` win per dimension, then the terminal, then `(120, 24)`.
+pub fn terminal_size_from(tty: Option<(u64, u64)>, columns: Option<str>, lines: Option<str>) -> (u64, u64) { burncore.unported() }
+
+pub fn tty_size() -> Option<(u64, u64)> needs { std.os.Libc } { burncore.unported() }
+
+pub fn terminal_size() -> (u64, u64) needs { std.os.Libc, std.sys.Env } { burncore.unported() }

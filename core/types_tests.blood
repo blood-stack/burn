@@ -1,0 +1,25 @@
+/// Round trips of every recorded Python state and loader input.
+namespace burncore
+
+test "python states and inputs roundtrip" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        for c in cases {
+            let id = burngolden.text(c, "id")
+            let state = c.get("state")?
+            let back = std.json.Value.parse(std.json.encode(std.json.decode<State>(state.encode())?))?
+            std.test.assert_eq("$id state", burngolden.json_diff(back, state) ?? "", "")
+            let inputs = c.get("inputs")?
+            let again = std.json.Value.parse(std.json.encode(std.json.decode<UsageData>(inputs.encode())?))?
+            std.test.assert_eq("$id inputs", burngolden.json_diff(again, inputs) ?? "", "")
+        }
+        assert cases.len() == 28
+    }
+}
+
+test "an absent optional field stays absent and a null one stays null" {
+    let codex = std.json.encode(Codex { model: .None })
+    assert codex == r#"{"model":null}"#
+    let flash = std.json.encode(FreeFlash { enabled: true, source: "cache", reason: .None, limits: .None, quota: .None, catalog_source: .None })
+    assert flash == r#"{"enabled":true,"source":"cache"}"#
+}

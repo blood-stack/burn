@@ -1,0 +1,30 @@
+/// Expected values were printed by CPython 3.
+namespace burncore
+
+test "round takes exact ties to even and other values to nearest" {
+    assert py_round(0.125, 2) == 0.12
+    assert py_round(0.375, 2) == 0.38
+    assert py_round(2.5, 0) == 2.0
+    assert py_round(2.675, 2) == 2.67
+    assert py_round(-0.125, 2) == -0.12
+    assert py_round(1234567.891, 1) == 1234567.9
+}
+
+test "integer division floors for negative numbers" {
+    assert floor_div(-7, 2) == -4
+    assert floor_div(7, -2) == -4
+    assert floor_div(-8, 2) == -4
+    assert floor_div(7, 2) == 3
+}
+
+test "integer modulo takes the sign of the divisor" {
+    assert floor_mod(-7, 3) == 2
+    assert floor_mod(7, -3) == -2
+    assert floor_mod(-6, 3) == 0
+}
+
+test "float modulo takes the sign of the divisor" {
+    assert float_mod(-7.5, 2.0) == 0.5
+    assert float_mod(7.5, -2.0) == -0.5
+    assert float_mod(5.5, 2.0) == 1.5
+}

@@ -1,0 +1,6 @@
+/// Python's JSON output, byte for byte.
+namespace burncore
+
+pub fn python_state_value(state: State, quota: std.json.Value) -> std.json.Value { unported() }
+
+pub fn python_json_dumps(value: std.json.Value) -> str { unported() }

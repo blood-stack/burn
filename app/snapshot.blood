@@ -1,0 +1,18 @@
+/// The quota snapshot, `quota-axi` and the model catalog fetch.
+namespace burn
+
+pub const FRESH_AGE_S: f64 = 60.0
+
+pub enum Snapshot { Fresh(std.json.Value), Stale { payload: std.json.Value, age_s: f64 }, Missing }
+
+pub fn snapshot_path(paths: Paths) -> str { burncore.unported() }
+
+pub fn load_snapshot(paths: Paths, now: f64) -> Snapshot needs { std.sys.Fs } { burncore.unported() }
+
+pub fn fetch_snapshot(paths: Paths, now: f64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { burncore.BurnError } { burncore.unported() }
+
+/// The catalog text, through `curl` with an 8 s limit.
+pub fn fetch_catalog(url: str) -> str needs { std.sys.Process } fails { burncore.BurnError } { burncore.unported() }
+
+/// Writes `text` to `path` through `path.tmp` and a rename.
+pub fn write_atomic(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { burncore.unported() }

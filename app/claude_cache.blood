@@ -1,0 +1,4 @@
+/// Incremental reading of Claude Code transcripts.
+namespace burn
+
+pub fn load_claude(paths: Paths) -> burncore.ClaudeUsage needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }

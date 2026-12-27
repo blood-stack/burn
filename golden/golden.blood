@@ -3,3 +3,57 @@ namespace burngolden
 
 /// Folder of the committed fixtures, relative to the repository root.
 pub const DIR: str = "tests/golden"
+
+/// Every JSON line of `tests/golden/NAME`, in file order. Blank lines are skipped.
+pub fn lines(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("$DIR/$name")?.lines() {
+        if !line.trim().is_empty() { out.push(std.json.Value.parse(line)?) }
+    }
+    out
+}
+
+/// The string member `key` of `v`, or `""`.
+pub fn text(v: std.json.Value, key: str) -> str {
+    let found = v.get(key) ?? return ""
+    if found is .Str(s) { s.clone() } else { "" }
+}
+
+/// JSON pointer of the first difference, or `.None`. Numbers match within
+/// `1e-9 * max(1, |want|)`, so `1` equals `1.0`; objects ignore key order.
+pub fn json_diff(got: std.json.Value, want: std.json.Value) -> Option<str> { diff_at(got, want, "") }
+
+priv fn number(n: std.json.Number) -> f64 { std.num.parse_f64(n.text) ?? 0.0 / 0.0 }
+
+priv fn diff_at(got: std.json.Value, want: std.json.Value, at: str) -> Option<str> {
+    let here: Option<str> = .Some(if at.is_empty() { "/" } else { at.clone() })
+    match want {
+        .Number(w) => {
+            let .Number(g) = got else { return here }
+            let a = number(g)
+            let b = number(w)
+            if std.f64.abs(a - b) <= 1e-9 * std.num.max(1.0, std.f64.abs(b)) { .None } else { here }
+        }
+        .List(w) => {
+            let .List(g) = got else { return here }
+            if g.len() != w.len() { return here }
+            for i in 0..w.len() {
+                if diff_at(g[i], w[i], "$at/$i") is .Some(p) { return .Some(p) }
+            }
+            .None
+        }
+        .Object { keys: wk, values: wv } => {
+            let .Object { keys: gk, .. } = got else { return here }
+            for i in 0..wk.len() {
+                let next = "$at/${wk[i]}"
+                let g = got.get(wk[i]) ?? return .Some(next)
+                if diff_at(g, wv[i], next) is .Some(p) { return .Some(p) }
+            }
+            for i in 0..gk.len() {
+                if (try want.get(gk[i])) is .Err(_) { return .Some("$at/${gk[i]}") }
+            }
+            .None
+        }
+        _ => if got == want { .None } else { here }
+    }
+}

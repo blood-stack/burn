@@ -1,0 +1,22 @@
+/// Read-only access to the OpenCode database.
+namespace burn
+
+/// `class` is the Python `sqlite3` exception name for this failure.
+@derive(std.Show)
+pub struct DbError { message: str, class: str }
+
+@derive(Copy)
+pub enum RowPred { Since(i64), Updated { since_ms: i64, after_ms: i64 }, KimiLike }
+
+/// Reads the rows `pred` selects, sorted. Retries `Busy` for up to 2 s.
+pub fn read_rows(db: str, pred: RowPred) -> burncore.UsageRows needs { std.sys.Fs, std.sys.Clock } fails { DbError } { burncore.unported() }
+
+pub fn workload(now: f64, db: str, db_label: str) -> burncore.Workload needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+
+pub fn kimi_all_time(db: str) -> Map<str, burncore.KimiEntry> needs { std.sys.Fs, std.sys.Clock } fails { DbError } { burncore.unported() }
+
+pub fn go_flash_spend(now: f64, db: str, db_label: str) -> burncore.GoFlashUsage needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+
+pub fn opendesign_spend(now: f64, db: str, db_label: str) -> burncore.OpenDesignUsage needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+
+pub fn detect_free_quota(now: f64, db: str) -> burncore.FlashQuota needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }

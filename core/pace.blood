@@ -1,0 +1,52 @@
+/// Pacing arithmetic: windows, burn multiples and their wording.
+namespace burncore
+
+pub fn parse_ts(value: Option<str>) -> Option<f64> { unported() }
+
+pub fn iso_ts(ts: f64) -> str { unported() }
+
+/// `datetime.fromtimestamp(ts, TORONTO).isoformat()`.
+pub fn local_iso(ts: f64, tz: time.TimeZone) -> str { unported() }
+
+pub fn human_duration(seconds: Option<f64>) -> str { unported() }
+
+pub fn reset_display(metric: LaneWindow) -> str { unported() }
+
+pub fn window_metric(win: std.json.Value, label: str, pool: Option<f64>, unit: Option<str>, now: f64, tz: time.TimeZone) -> Option<LaneWindow> { unported() }
+
+pub fn calendar_month_before(ts: f64) -> f64 { unported() }
+
+pub fn calendar_month_elapsed_days(metric: LaneWindow, now: f64) -> Option<f64> { unported() }
+
+pub fn early_burn_multiple(win: std.json.Value, metric: LaneWindow, now: f64) -> Option<f64> { unported() }
+
+pub fn go_flash_burn_multiple(metric: LaneWindow, events: [Event], now: f64) -> Option<f64> { unported() }
+
+pub fn claude_token_cost(model: str, usage: std.json.Value) -> f64 { unported() }
+
+@derive(std.Json, Copy)
+pub struct ClaudeLocalPace { burn_multiple: f64, projected_remaining_pct: f64 }
+
+pub fn claude_local_pace(metric: LaneWindow, events: [Event], now: f64) -> Option<ClaudeLocalPace> { unported() }
+
+pub fn classify(metric: LaneWindow, exhausted: bool) -> str { unported() }
+
+pub fn is_zai_peak(now: f64, tz: time.TimeZone) -> bool { unported() }
+
+pub fn fmt_sustain(metric: LaneWindow) -> str { unported() }
+
+pub fn parse_free_flash_limits(row: std.json.Value) -> FlashLimits { unported() }
+
+pub fn fmt_token_count(value: Option<i64>) -> Option<str> { unported() }
+
+pub fn free_flash_limits_summary(limits: Option<FlashLimits>) -> Option<str> { unported() }
+
+pub fn fmt_tokens_short(value: i64) -> str { unported() }
+
+pub fn free_pool_summary(free_flash: FreeFlash, now: f64) -> FreePool { unported() }
+
+pub fn free_track_line(pool: FreePool) -> str { unported() }
+
+pub fn free_table_pace(pool: FreePool) -> str { unported() }
+
+pub fn free_pool_line(pool: FreePool) -> str { unported() }

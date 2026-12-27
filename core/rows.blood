@@ -1,0 +1,50 @@
+/// Table rows: which lanes to show, in which order, with which words.
+namespace burncore
+
+pub fn lane_daily_allowance(lane: Lane) -> Option<f64> { unported() }
+
+pub fn pace_text(burn: Option<f64>) -> str { unported() }
+
+pub fn pace_advice(burn: Option<f64>) -> Option<str> { unported() }
+
+pub fn window_pace_text(metric: LaneWindow) -> str { unported() }
+
+pub fn limiting_window(lane: Lane) -> Option<LaneWindow> { unported() }
+
+pub fn short_model(model: str, provider: str) -> str { unported() }
+
+pub fn lane_use_now(lane: Lane, state: State) -> str { unported() }
+
+pub fn lane_pace(lane: Lane) -> Option<f64> { unported() }
+
+pub fn window_budget(lane: Lane) -> Vec<LaneWindow> { unported() }
+
+pub fn allowance_text(daily_pct: f64) -> str { unported() }
+
+pub fn status_text(status: str) -> str { unported() }
+
+pub fn span_of(values: [f64]) -> (Option<f64>, Option<f64>) { unported() }
+
+pub struct TableRow {
+    name: str,
+    provider: str,
+    best: Vec<str>,
+    use_now: Vec<str>,
+    left: Vec<str>,
+    resets: Vec<str>,
+    pace: Vec<str>,
+    rate: Vec<str>,
+    rate_burns: Vec<Option<f64>>,
+    pace_burn: Option<f64>,
+    left_min: f64,
+    status: str,
+    throttle: bool,
+}
+
+pub enum RowItem { Row(TableRow), Divider(str) }
+
+pub struct AssembledRows { all_rows: Vec<RowItem>, pool: FreePool }
+
+pub fn assemble_rows(state: State, debug: bool) -> AssembledRows { unported() }
+
+pub fn detail_lines(state: State) -> Vec<str> { unported() }

@@ -1,0 +1,4 @@
+/// Phone-width cards.
+namespace burncore
+
+pub fn render_mobile(state: State, width: u64, plain: bool, color: bool, details: bool, debug: bool) -> str { unported() }

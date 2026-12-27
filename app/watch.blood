@@ -1,0 +1,11 @@
+/// The live dashboard loop.
+namespace burn
+
+/// One rendered frame and how long to show it.
+pub struct Frame { text: str, wait_ms: u64 }
+
+pub struct WatchOptions { plain: bool, color: bool, is_tty: bool }
+
+/// Paints `render_once` until `wait` returns true, which means interrupted. `emit` gets one call per frame.
+/// Returns 130 when interrupted. A failed render keeps the last good frame and shows the error on the last row.
+pub fn watch_dashboard(render_once: () -> Result<Frame, burncore.BurnError>, size: () -> (u64, u64), emit: ([u8]) -> (), wait: (u64) -> bool, options: WatchOptions) -> u8 { burncore.unported() }

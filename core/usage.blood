@@ -1,0 +1,42 @@
+/// OpenCode message parsing and the loaders' arithmetic over parsed rows.
+namespace burncore
+
+pub const DEEPSEEK_FLASH_RATES: Rates = Rates { input: 0.15, cache_read: 0.003, cache_write: 0.15, output: 0.60 }
+
+pub const KIMI_RATES: Rates = Rates { input: 2.00, cache_read: 0.20, cache_write: 2.00, output: 10.00 }
+
+pub const MINIMAX_RATES: Rates = Rates { input: 0.80, cache_read: 0.05, cache_write: 0.80, output: 3.10 }
+
+pub fn token_cost(tokens: Tokens, rates: Rates) -> f64 { unported() }
+
+pub fn total_tokens(tokens: Tokens) -> i64 { unported() }
+
+pub fn round_6(value: f64) -> f64 { unported() }
+
+pub fn model_id(data: std.json.Value) -> str { unported() }
+
+pub fn model_key(model: str) -> Option<str> { unported() }
+
+pub fn raw_db_cost(data: std.json.Value) -> f64 { unported() }
+
+pub fn UsageRows.new() -> UsageRows { unported() }
+
+/// Parses `data` and appends the row. Returns false when Python's loaders would drop it.
+pub fn UsageRows.push_message(mut rows: UsageRows, id: [u8], created_ms: i64, updated_ms: i64, data: [u8]) -> bool { unported() }
+
+/// Stable sort by `created_ms`. Call once after a batch of `push_message`.
+pub fn UsageRows.sort(mut rows: UsageRows) { unported() }
+
+/// The bytes of `span`.
+pub fn UsageRows.text(rows: UsageRows, span: Span) -> [u8] from { rows } { unported() }
+
+/// The model name of `row`.
+pub fn UsageRows.model(rows: UsageRows, row: UsageRow) -> str { unported() }
+
+pub fn workload_from_rows(now: f64, rows: UsageRows, db_label: str) -> Workload { unported() }
+
+pub fn kimi_all_time_from_map(map: Map<str, KimiEntry>) -> Spend { unported() }
+
+pub fn go_flash_spend_from_rows(now: f64, rows: UsageRows, db_label: str) -> GoFlashUsage { unported() }
+
+pub fn opendesign_spend_from_rows(now: f64, rows: UsageRows, db_label: str) -> OpenDesignUsage { unported() }

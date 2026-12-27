@@ -1,0 +1,21 @@
+/// Every file location, each with an environment override.
+namespace burn
+
+pub struct Paths {
+    home: str,
+    lc: str,
+    state_dir: str,
+    opencode_db: str,
+    /// The database path as the loaders print it: the raw override when one is set.
+    db_label: str,
+    claude_projects: str,
+    codex_config: str,
+    codex_config_src: str,
+    /// True when an environment variable chose `codex_config`; the source config is then ignored.
+    codex_override: bool,
+    opencode_bin: str,
+    quota_bin: str,
+    quota_file: Option<str>,
+}
+
+pub fn Paths.from_env() -> Paths needs { std.sys.Env, std.sys.Fs } { burncore.unported() }

@@ -1,0 +1,17 @@
+/// Text helpers shared by the table, cards and context block.
+namespace burncore
+
+pub const EM_DASH: str = "\u{2014}"
+
+pub fn strip_ansi(text: str) -> str { unported() }
+
+pub fn abbrev_ds(text: str) -> str { unported() }
+
+/// Python `%g`.
+pub fn fmt_g(value: f64) -> str { unported() }
+
+pub fn commas(value: f64) -> str { unported() }
+
+pub fn pct_per_hour(daily_pct: f64) -> str { unported() }
+
+pub fn asc(value: str, plain: bool) -> str { unported() }

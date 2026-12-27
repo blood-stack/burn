@@ -1,0 +1,25 @@
+/// Colours for table cells and the painted background.
+namespace burncore
+
+pub const TERMINAL_BASE: str = "\u{1b}[38;2;230;237;243m"
+
+pub const TERMINAL_RESET: str = "\u{1b}[0m"
+
+/// ANSI code for a lane status; `.None` when the status has no colour.
+pub fn status_color(status: str) -> Option<str> { unported() }
+
+pub fn paint(text: str, style: Option<str>, plain: bool, color: bool) -> str { unported() }
+
+pub fn scale_style(value: Option<f64>, low: Option<f64>, high: Option<f64>, fallback: Option<str>) -> Option<str> { unported() }
+
+pub fn pace_color(burn: Option<f64>) -> Option<str> { unported() }
+
+pub fn pace_cell_color(text: str, burn: Option<f64>) -> Option<str> { unported() }
+
+pub fn cell_pct(text: str) -> Option<f64> { unported() }
+
+pub fn cell_x(text: str) -> Option<f64> { unported() }
+
+pub fn cell_duration_hours(text: str) -> Option<f64> { unported() }
+
+pub fn paint_background_line(line: str, width: u64) -> str { unported() }

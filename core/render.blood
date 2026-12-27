@@ -1,0 +1,8 @@
+/// The wide table, and the choice between table and cards.
+namespace burncore
+
+/// `min_widths` holds column widths to keep: empty means none. It is updated to the widths used, so
+/// passing it back stops columns from shrinking. A different column count resets it.
+pub fn render_wide(state: State, plain: bool, color: bool, details: bool, debug: bool, compact: bool, mut min_widths: Vec<u64>) -> str { unported() }
+
+pub fn render(state: State, plain: bool, color: bool, details: bool, debug: bool, width: Option<u64>, mut min_widths: Vec<u64>) -> str { unported() }

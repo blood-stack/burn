@@ -1,8 +1,25 @@
 /// Python number semantics that Blood's operators do not share.
 namespace burncore
 
-/// Python `a // b` for floats' integer callers: floors instead of truncating.
+/// Python `a // b` for integers: rounds toward minus infinity. `b` must not be 0.
 pub fn floor_div(a: i64, b: i64) -> i64 {
     let q: i64 = a / b
     if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Python `a % b` for integers: the result takes the sign of `b`.
+pub fn floor_mod(a: i64, b: i64) -> i64 {
+    let r: i64 = a % b
+    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+}
+
+/// Python `a % b` for floats: the result takes the sign of `b`.
+pub fn float_mod(a: f64, b: f64) -> f64 {
+    let r: f64 = a % b
+    if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+}
+
+/// Python `round(x, places)`: half to even on the exact binary value.
+pub fn py_round(x: f64, places: u64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x, places)) ?? x
 }

@@ -1,0 +1,31 @@
+/// The command line.
+namespace burn
+
+pub const DEFAULT_WATCH_SECONDS: f64 = 1.0
+
+pub struct Args {
+    json: bool = false,
+    quiet: bool = false,
+    model_bench: bool = false,
+    context: bool = false,
+    harness: Option<str> = .None,
+    model_role: Option<str> = .None,
+    command_role: Option<str> = .None,
+    watch: Option<f64> = .None,
+    once: bool = false,
+    details: bool = false,
+    debug: bool = false,
+    plain: bool = false,
+    mobile: bool = false,
+    wide: bool = false,
+    at: Option<str> = .None,
+}
+
+pub fn Args.is_dashboard(a: Args) -> bool { burncore.unported() }
+
+/// Fails with the message after `burn: error: `.
+pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } { burncore.unported() }
+
+pub fn usage() -> str { burncore.unported() }
+
+pub fn help() -> str { burncore.unported() }

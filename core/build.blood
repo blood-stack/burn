@@ -1,0 +1,16 @@
+/// Builds the whole state from quota, usage and the clock.
+namespace burncore
+
+pub struct BuildInputs {
+    /// Unix seconds.
+    now: f64,
+    /// America/Toronto.
+    tz: time.TimeZone,
+    quota: std.json.Value,
+    /// Guard output; `.None` uses the direct-build default.
+    free_flash: Option<FreeFlash>,
+    usage: UsageData,
+    codex_model: Option<str>,
+}
+
+pub fn build(inputs: BuildInputs) -> State { unported() }

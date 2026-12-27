@@ -1,6 +1,6 @@
 # burn: Blood rewrite of quotarev
 
-Status: approved 2026-12-26. `bootstrap` and `sqlite-gate` are done (gate passed). Next: `stubs`.
+Status: approved 2026-12-26. `bootstrap`, `sqlite-gate` and `stubs` are done. Next: worker cards, `width` first.
 
 ## Context
 
@@ -140,7 +140,14 @@ separately, every second. The terminal can draw the blank screen in between. It 
 - Same function names and argument order as the Rust file named in the card. Type mapping: `&str` to
   `str`, `&Value` to `std.json.Value`, `Vec`/`Option` unchanged, `Result<T, String>` to
   `fails { BurnError }`, `DateTime<Tz>` to `time.TimeZone` plus unix seconds.
-- The `stubs` card commits every public signature as a compiling stub. After that, signatures are fixed.
+- The committed stubs are the contract, including where they differ from Rust. Delete `unported()` calls from your
+  file only. What changed on purpose:
+  - Usage rows are plain data in `UsageRows`; ids, `finish` and `error` are `Span`s into one byte arena, and
+    `model` indexes a table. The binary cache can then load without a string per row.
+  - `core/quota.blood` does no I/O. `app/` asks `catalog_due`, fetches if told to, and passes the text in.
+    `app/db.blood` holds `detect_free_quota` and every function that took a `Path`.
+  - Model ids and `OPENDESIGN_POOL_7D_USD` are constants in `core/types.blood`, once.
+  - Formatters that Rust repeats in `render/` and `mobile/` exist once, in `pace`, `text`, `style` or `rows`.
 - `burngolden`: `lines(name: str) -> Vec<std.json.Value>` and
   `json_diff(got, want) -> Option<str>`, which returns the JSON pointer of the first difference.
   Numbers match within `1e-9 * max(1, |want|)`; objects compare by key set; arrays by index.
@@ -181,7 +188,7 @@ separately, every second. The terminal can draw the blank screen in between. It 
   the rewrite. Record results in `docs/sqlite-gate.md`. Commit: `test: gate bsqlite on a database copy`.
 
 **`stubs`**
-- [ ] `core/types.blood` from `src/types.rs`, all signatures as stubs, `golden/golden.blood`, `core/pynum.blood`.
+- [x] `core/types.blood` from `src/types.rs`, all signatures as stubs, `golden/golden.blood`, `core/pynum.blood`.
 - Done: `scripts/check core/types.blood 2` (names from `tests/types_roundtrip.rs`), `scripts/check golden/golden.blood 4`,
   `scripts/check core/pynum.blood 4` (ties, negative floor, negative modulo, float `fmod`).
   Commit: `feat: add types, numeric helpers and stubs`.
