@@ -1,0 +1,4 @@
+/// Entry point. Replace the stub with the real wiring.
+namespace burn
+
+pub fn main() -> u8 { 0u8 }

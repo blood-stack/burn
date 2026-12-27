@@ -1,0 +1,8 @@
+/// `burncore`: quota logic and rendering. No files, clocks, processes or C.
+/// `time` asks for `.Fs` for its loader; core only uses its pure lookups.
+Package {
+    name: "burncore"
+    version: "0.1.0"
+    deps: [Dep { name: "time", caps: [.Fs] }]
+    test_deps: [Dep { name: "burngolden" }]
+}

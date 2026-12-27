@@ -1,0 +1,8 @@
+/// Python number semantics that Blood's operators do not share.
+namespace burncore
+
+/// Python `a // b` for floats' integer callers: floors instead of truncating.
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}

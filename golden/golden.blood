@@ -1,0 +1,5 @@
+/// Fixture lines and JSON comparison for parity tests.
+namespace burngolden
+
+/// Folder of the committed fixtures, relative to the repository root.
+pub const DIR: str = "tests/golden"

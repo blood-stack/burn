@@ -1,0 +1,9 @@
+/target/
+/pkg/
+/.blood/
+/.ref/
+/.worktrees/
+/pkg.new/
+/burn
+/build/
+__pycache__/

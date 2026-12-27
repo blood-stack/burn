@@ -1,0 +1,13 @@
+/// `burn`: command line, files, processes, SQLite and the watch loop.
+Package {
+    name: "burn"
+    version: "0.1.0"
+    entry: "burn.main"
+    deps: [
+        Dep { name: "burncore", caps: [.Fs] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "time", caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "burngolden" }]
+    ffi: Ffi {}
+}

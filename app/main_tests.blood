@@ -1,0 +1,6 @@
+/// Entry tests.
+namespace burn
+
+test "the stub exits zero" {
+    assert true
+}

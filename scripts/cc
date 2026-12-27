@@ -1,0 +1,6 @@
+#!/bin/sh
+# C compiler Blood links with. Override with BURN_CLANG=/path/to/clang.
+for c in "${BURN_CLANG:-}" clang-19 clang-20 clang-21 clang; do
+  [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && exec "$c" "$@"
+done
+echo "scripts/cc: no clang found; install clang 19 or later" >&2; exit 127
