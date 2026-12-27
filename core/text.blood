@@ -3,15 +3,296 @@ namespace burncore
 
 pub const EM_DASH: str = "\u{2014}"
 
-pub fn strip_ansi(text: str) -> str { unported() }
+/// Python `ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")`: drop those sequences and
+/// keep every other byte, including an unterminated `ESC[`.
+pub fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (index: u64 = 0) {
+        if index >= text.len() { break }
+        let skipped = false
+        if text.byte(index) == 27u8 && index + 1u64 < text.len() && text.byte(index + 1u64) == 91u8 {
+            if ansi_end(text, index + 2u64) is .Some(after) {
+                index = after
+                skipped = true
+            }
+        }
+        if !skipped {
+            out.push_byte(text.byte(index))
+            continue(index + 1u64)
+        } else {
+            continue(index)
+        }
+    }
+    out.to_str() ?? ""
+}
 
-pub fn abbrev_ds(text: str) -> str { unported() }
+/// Byte just past the `m` that closes an ANSI sequence starting at `from`, or
+/// `.None` when the sequence never closes.
+priv fn ansi_end(text: str, from: u64) -> Option<u64> {
+    loop (at: u64 = from) {
+        if at >= text.len() { break .None }
+        let b = text.byte(at)
+        if std.text.is_ascii_digit(b) || b == 59u8 {
+            continue(at + 1u64)
+        }
+        if b == 109u8 { break .Some(at + 1u64) } else { break .None }
+    }
+}
 
-/// Python `%g`.
-pub fn fmt_g(value: f64) -> str { unported() }
+pub fn abbrev_ds(text: str) -> str {
+    let once = scan_replace(text, .DsV41Flash)
+    let twice = scan_replace(once, .DsFlash)
+    let thrice = scan_replace(twice, .Flash)
+    let four = scan_replace(thrice, .Ds)
+    let five = scan_replace(four, .FreeEco)
+    scan_replace(five, .GeminiHelium)
+}
 
-pub fn commas(value: f64) -> str { unported() }
+/// The six Python `re.sub` passes, in source order.
+@derive(Copy)
+priv enum Pass { DsV41Flash, DsFlash, Flash, Ds, FreeEco, GeminiHelium }
 
-pub fn pct_per_hour(daily_pct: f64) -> str { unported() }
+/// Replaces every left-to-right match of one pass and copies everything else.
+priv fn scan_replace(text: str, pass: Pass) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (index: u64 = 0) {
+        if index >= text.len() { break }
+        let stop = match_end(text, index, pass)
+        if stop is .Some(end) {
+            out.push_str(replacement(text, index, end, pass))
+            continue(end)
+        } else {
+            out.push_byte(text.byte(index))
+            continue(index + 1u64)
+        }
+    }
+    out.to_str() ?? ""
+}
 
-pub fn asc(value: str, plain: bool) -> str { unported() }
+priv fn match_end(text: str, index: u64, pass: Pass) -> Option<u64> {
+    match pass {
+        .DsV41Flash => match_ds_v41_flash(text, index),
+        .DsFlash => match_ds_flash(text, index),
+        .Flash => match_flash(text, index),
+        .Ds => match_ds(text, index),
+        .FreeEco => match_free_eco(text, index),
+        .GeminiHelium => match_gemini_helium(text, index),
+    }
+}
+
+priv fn replacement(text: str, index: u64, end: u64, pass: Pass) -> str {
+    match pass {
+        // `ds-1214-` is eight bytes; only `free` (four) or `eco` (three) matched.
+        .FreeEco => if end - index == 12u64 { "1214-free" } else { "1214-eco" },
+        // `gemini-helium-` is fourteen bytes; the suffix matched as lowercase.
+        .GeminiHelium => text[index + 14u64..end].clone(),
+        .Ds => "ds",
+        _ => "ds-1214",
+    }
+}
+
+/// `deepseek[-\s]+v4.1[-\s]+flash(?:[-\s]+1214)?`, case-insensitive.
+priv fn match_ds_v41_flash(text: str, index: u64) -> Option<u64> {
+    if !starts_with_ci(text, index, "deepseek") { return .None }
+    let after = sep_run(text, index + 8u64, false) ?? return .None
+    if !starts_with_ci(text, after, "v4.1") { return .None }
+    let flash = sep_run(text, after + 4u64, false) ?? return .None
+    if !starts_with_ci(text, flash, "flash") { return .None }
+    let flash_end = flash + 5u64
+    let more = sep_run(text, flash_end, false) ?? return .Some(flash_end)
+    if starts_with_ci(text, more, "1214") { .Some(more + 4u64) } else { .Some(flash_end) }
+}
+
+/// `deepseek[-\s]+flash(?:\s+1214)?`, case-insensitive.
+priv fn match_ds_flash(text: str, index: u64) -> Option<u64> {
+    if !starts_with_ci(text, index, "deepseek") { return .None }
+    let flash = sep_run(text, index + 8u64, false) ?? return .None
+    if !starts_with_ci(text, flash, "flash") { return .None }
+    let flash_end = flash + 5u64
+    let more = sep_run(text, flash_end, true) ?? return .Some(flash_end)
+    if starts_with_ci(text, more, "1214") { .Some(more + 4u64) } else { .Some(flash_end) }
+}
+
+/// `flash(?:[-\s]+1214)?`, case-insensitive.
+priv fn match_flash(text: str, index: u64) -> Option<u64> {
+    if !starts_with_ci(text, index, "flash") { return .None }
+    let flash_end = index + 5u64
+    let more = sep_run(text, flash_end, false) ?? return .Some(flash_end)
+    if starts_with_ci(text, more, "1214") { .Some(more + 4u64) } else { .Some(flash_end) }
+}
+
+/// `deepseek`, case-insensitive.
+priv fn match_ds(text: str, index: u64) -> Option<u64> {
+    if starts_with_ci(text, index, "deepseek") { .Some(index + 8u64) } else { .None }
+}
+
+/// `\bds-1214-(free|eco)\b`, case-sensitive.
+priv fn match_free_eco(text: str, index: u64) -> Option<u64> {
+    if !word_boundary_before(text, index) || !starts_with_exact(text, index, "ds-1214-") {
+        return .None
+    }
+    let after = index + 8u64
+    if starts_with_exact(text, after, "free") && word_boundary_after(text, after + 4u64) {
+        return .Some(after + 4u64)
+    }
+    if starts_with_exact(text, after, "eco") && word_boundary_after(text, after + 3u64) {
+        return .Some(after + 3u64)
+    }
+    .None
+}
+
+/// `\bgemini-helium-([a-z]+)\b`, case-sensitive.
+priv fn match_gemini_helium(text: str, index: u64) -> Option<u64> {
+    if !word_boundary_before(text, index) || !starts_with_exact(text, index, "gemini-helium-") {
+        return .None
+    }
+    let after = index + 14u64
+    let end = loop (at: u64 = after) {
+        if at < text.len() && std.text.is_ascii_lower(text.byte(at)) {
+            continue(at + 1u64)
+        }
+        break at
+    }
+    if end == after || !word_boundary_after(text, end) { return .None }
+    .Some(end)
+}
+
+/// Greedy `[-\s]+` (or `\s+`) run from `index`; `.None` when empty.
+priv fn sep_run(text: str, index: u64, whitespace_only: bool) -> Option<u64> {
+    let end = loop (at: u64 = index) {
+        if at < text.len() {
+            let b = text.byte(at)
+            let is_sep = if whitespace_only {
+                std.text.is_ascii_space(b)
+            } else {
+                b == 45u8 || std.text.is_ascii_space(b)
+            }
+            if is_sep { continue(at + 1u64) }
+        }
+        break at
+    }
+    if end > index { .Some(end) } else { .None }
+}
+
+/// ASCII case-insensitive prefix test.
+priv fn starts_with_ci(text: str, index: u64, literal: str) -> bool {
+    if index + literal.len() > text.len() { return false }
+    for i in 0..literal.len() {
+        let a = text.byte(index + i)
+        let b = literal.byte(i)
+        let folded = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let want = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if folded != want { return false }
+    }
+    true
+}
+
+priv fn starts_with_exact(text: str, index: u64, literal: str) -> bool {
+    if index + literal.len() > text.len() { return false }
+    for i in 0..literal.len() {
+        if text.byte(index + i) != literal.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95u8 }
+
+/// Python `\b` before `index`; the match must start with a word byte.
+priv fn word_boundary_before(text: str, index: u64) -> bool {
+    if index == 0u64 { true } else { !is_word(text.byte(index - 1u64)) }
+}
+
+priv fn word_boundary_after(text: str, index: u64) -> bool {
+    if index >= text.len() { true } else { !is_word(text.byte(index)) }
+}
+
+/// Python `%g`: six significant digits, trailing zeros trimmed, scientific
+/// outside `1e-4 <= |v| < 1e6`. Ties round to even, as Python's formatter does.
+pub fn fmt_g(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let magnitude = std.f64.abs(value)
+    let base = std.f64.floor(std.f64.log10(magnitude))
+    let mut_exponent: i64 = base.to_i64()
+    // `log10` can land one step off at an exact power of ten.
+    if magnitude < std.f64.pow(10.0, mut_exponent.to_f64()) { mut_exponent -= 1 }
+    if magnitude >= std.f64.pow(10.0, (mut_exponent + 1i64).to_f64()) { mut_exponent += 1 }
+    if mut_exponent < -4i64 || mut_exponent >= 6i64 {
+        return sci_text(value, mut_exponent)
+    }
+    let decimals: u64 = (5i64 - mut_exponent).to_u64()
+    let text = text_trim_zeros(std.text.fmt_f64_fixed_ties_even(value, decimals))
+    // Rounding six significant digits can carry `999999.5` into `1e+06`.
+    if mut_exponent == 5i64 && integer_digits(text) > 6u64 { return sci_text(value, 6i64) }
+    text
+}
+
+/// `d.dddde±dd`, as Python `%g` prints outside the fixed range.
+priv fn sci_text(value: f64, exponent: i64) -> str {
+    let mantissa = value / std.f64.pow(10.0, exponent.to_f64())
+    let text = text_trim_zeros(std.text.fmt_f64_fixed_ties_even(mantissa, 5u64))
+    if text == "10" || text == "-10" {
+        let next = value / std.f64.pow(10.0, (exponent + 1i64).to_f64())
+        let carried = text_trim_zeros(std.text.fmt_f64_fixed_ties_even(next, 5u64))
+        return with_exponent(carried, exponent + 1i64)
+    }
+    with_exponent(text, exponent)
+}
+
+priv fn with_exponent(mantissa: str, exponent: i64) -> str {
+    let sign = if exponent < 0i64 { "-" } else { "+" }
+    let magnitude: u64 = if exponent < 0i64 { (-exponent).to_u64() } else { exponent.to_u64() }
+    let digits = if magnitude < 10u64 { "0$magnitude" } else { "$magnitude" }
+    "${mantissa}e${sign}${digits}"
+}
+
+priv fn integer_digits(text: str) -> u64 {
+    let start: u64 = if text.starts_with("-") { 1u64 } else { 0u64 }
+    let at = text.find(".") ?? text.len()
+    at - start
+}
+
+/// Drops the trailing zeros of a fractional decimal, and a bare trailing dot.
+priv fn text_trim_zeros(text: str) -> str {
+    let end: u64 = if text.contains(".") {
+        loop (at: u64 = text.len()) {
+            if at > 0u64 && text.byte(at - 1u64) == 48u8 { continue(at - 1u64) }
+            if at > 0u64 && text.byte(at - 1u64) == 46u8 { break at - 1u64 }
+            break at
+        }
+    } else {
+        text.len()
+    }
+    text[0u64..end].clone()
+}
+
+/// Python `"{:,.0f}"`: round half to even, then group every three digits.
+pub fn commas(value: f64) -> str {
+    let rounded = std.text.fmt_f64_fixed_ties_even(value, 0u64)
+    let negative = rounded.starts_with("-")
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let count = rounded.len() - start
+    let out = std.bytes.Bytes.new()
+    if negative { out.push_byte(45u8) }
+    for i in 0..count {
+        if i > 0u64 && (count - i) % 3u64 == 0u64 { out.push_byte(44u8) }
+        out.push_byte(rounded.byte(start + i))
+    }
+    out.to_str() ?? ""
+}
+
+/// Python `pct_per_hour`: hourly equivalent of a `%/day` allowance.
+pub fn pct_per_hour(daily_pct: f64) -> str {
+    let hourly = daily_pct / 24.0
+    if hourly >= 1.0 {
+        std.text.fmt_f64_fixed_ties_even(hourly, 1u64)
+    } else if hourly >= 0.01 {
+        std.text.fmt_f64_fixed_ties_even(hourly, 2u64)
+    } else {
+        std.text.fmt_f64_fixed_ties_even(hourly, 3u64)
+    }
+}
+
+/// Python `asc`: the ASCII stand-in for the em dash under `--plain`.
+pub fn asc(value: str, plain: bool) -> str {
+    if plain { value.replace(EM_DASH, "-") } else { value.clone() }
+}

@@ -1,0 +1,145 @@
+/// `core/text.blood` must match the Python helpers and the Rust port in
+/// `src/render/text.rs`. Expected strings come from Python
+/// `executable_ai-pace` on 2026-12-26; nothing reads live user data.
+namespace burncore
+
+test "abbrev_ds_maps_every_python_spelling" {
+    // The 13 spellings from `tests/golden_context.rs`, each verified against
+    // Python's six `re.sub` passes.
+    let cases: [(str, str); 13] = [
+        ("opendesign/deepseek-v4.1-flash-eco", "opendesign/1214-eco"),
+        ("opencode/deepseek-v4.1-flash-free", "opencode/1214-free"),
+        ("opencode-go/deepseek-v4.1-flash", "opencode-go/ds-1214"),
+        ("DeepSeek V4.1 Flash 1214", "ds-1214"),
+        ("deepseek flash 1214", "ds-1214"),
+        ("Flash 1214", "ds-1214"),
+        ("Free Flash uses its own daily quota", "Free ds-1214 uses its own daily quota"),
+        ("deepseek", "ds"),
+        ("gemini-helium-low", "low"),
+        ("gemini-helium-headless-high", "headless-high"),
+        ("a gemini-helium-low b", "a low b"),
+        ("kimi-k3.1-pro", "kimi-k3.1-pro"),
+        ("ds-1214-freed", "ds-1214-freed"),
+    ]
+    assert cases.len() == 13
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("abbrev_ds case ${i}: ${c.0}", abbrev_ds(c.0), c.1)
+    }
+}
+
+test "strip_ansi_matches_python_regex" {
+    // Python `ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")`.
+    let cases: [(str, str); 9] = [
+        ("plain", "plain"),
+        ("\u{1b}[31mred\u{1b}[0m", "red"),
+        ("\u{1b}[m", ""),
+        ("\u{1b}[1;38;2;230;237;243mX\u{1b}[0m", "X"),
+        // Not a full sequence, so Python leaves both alone.
+        ("\u{1b}[12", "\u{1b}[12"),
+        ("\u{1b}[5X", "\u{1b}[5X"),
+        ("", ""),
+        ("a\u{1b}[0;0mb", "ab"),
+        ("\u{1b}[31m\u{2014}\u{1b}[0m ok", "\u{2014} ok"),
+    ]
+    assert cases.len() == 9
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("strip_ansi case ${i}: ${c.0}", strip_ansi(c.0), c.1)
+    }
+}
+
+test "fmt_g_matches_python_percent_g" {
+    // Python `"%g" % value`: six significant digits, trailing zeros trimmed,
+    // scientific outside `1e-4 <= |v| < 1e6`.
+    let cases: [(f64, str); 17] = [
+        (0.0, "0"),
+        (1.0, "1"),
+        (2.0, "2"),
+        (1.5, "1.5"),
+        (2.5, "2.5"),
+        (0.5, "0.5"),
+        (74.0, "74"),
+        (1234.5678, "1234.57"),
+        (3.14159265, "3.14159"),
+        (0.001, "0.001"),
+        (0.0001, "0.0001"),
+        (0.000123456, "0.000123456"),
+        (0.00005, "5e-05"),
+        (1e-5, "1e-05"),
+        (1e16, "1e+16"),
+        (123456789.0, "1.23457e+08"),
+        (-1234.5678, "-1234.57"),
+    ]
+    assert cases.len() == 17
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("fmt_g case ${i}: ${c.0}", fmt_g(c.0), c.1)
+    }
+    // Rounding six significant digits can carry into the scientific range.
+    std.test.assert_eq("fmt_g carry 999999.5", fmt_g(999999.5), "1e+06")
+}
+
+test "commas_matches_python_grouped_zero" {
+    // Python `"{:,.0f}"`, which rounds ties to even before grouping.
+    let cases: [(f64, str); 16] = [
+        (0.0, "0"),
+        (1.0, "1"),
+        (84.0, "84"),
+        (999.0, "999"),
+        (1000.0, "1,000"),
+        (1234.0, "1,234"),
+        (1000000.0, "1,000,000"),
+        (1234567.0, "1,234,567"),
+        (-1234.0, "-1,234"),
+        (0.5, "0"),
+        (1.5, "2"),
+        (2.5, "2"),
+        (3.5, "4"),
+        (1234.5, "1,234"),
+        (1235.5, "1,236"),
+        (-0.5, "-0"),
+    ]
+    assert cases.len() == 16
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("commas case ${i}: ${c.0}", commas(c.0), c.1)
+    }
+}
+
+test "pct_per_hour_matches_python" {
+    // Python `pct_per_hour`: precision scales with the hourly value.
+    let cases: [(f64, str); 16] = [
+        (24.0, "1.0"),
+        (48.0, "2.0"),
+        (100.0, "4.2"),
+        (23.9, "1.00"),
+        (2.4, "0.10"),
+        (1.2, "0.05"),
+        (0.9, "0.04"),
+        (0.6, "0.02"),
+        (0.24, "0.01"),
+        (0.12, "0.005"),
+        (0.01, "0.000"),
+        (0.006, "0.000"),
+        (3.3, "0.14"),
+        (7.0, "0.29"),
+        (4.8, "0.20"),
+        (0.0, "0.000"),
+    ]
+    assert cases.len() == 16
+    for i in 0..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("pct_per_hour case ${i}: ${c.0}", pct_per_hour(c.0), c.1)
+    }
+}
+
+test "asc_swaps_em_dash_only_in_plain" {
+    // Python `asc`: under `--plain` the em dash becomes a hyphen; all else is kept.
+    std.test.assert_eq("asc keeps em dash", asc("a \u{2014} b", false), "a \u{2014} b")
+    std.test.assert_eq("asc plain em dash", asc("a \u{2014} b", true), "a - b")
+    std.test.assert_eq("asc plain middle dot", asc("5 \u{2014} 3 \u{00b7} 2", true), "5 - 3 \u{00b7} 2")
+    std.test.assert_eq("asc lone em dash", asc("\u{2014}", true), "-")
+    std.test.assert_eq("asc empty", asc("", true), "")
+    std.test.assert_eq("asc plain text", asc("plain", true), "plain")
+}
