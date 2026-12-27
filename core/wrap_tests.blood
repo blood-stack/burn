@@ -1,0 +1,96 @@
+/// `core/wrap.blood` must match Python's `textwrap` and `wrap_tokens`.
+///
+/// Expected strings come from Python 3 on 2026-12-26, run against the same
+/// inputs; the four cases below are the card's long token, indent, wide glyph
+/// and empty-text tests. `\x1f` separates lines so blank lines stay visible.
+namespace burncore
+
+test "wrap_text_breaks_long_tokens" {
+    let cases: [(str, u64, str, str); 3] = [
+        ("supercalifragilisticexpialidocious", 10u64, "", "supercalif\x1fragilistic\x1fexpialidoc\x1fious"),
+        ("a very long token: supercalifragilisticexpialidocious end", 12u64, "",
+         "a very long\x1ftoken: super\x1fcalifragilis\x1fticexpialido\x1fcious end"),
+        ("prefix 0123456789abcdefghij suffix", 16u64, "", "prefix 012345678\x1f9abcdefghij\x1fsuffix"),
+    ]
+    assert cases.len() == 3
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("wrap_text long token case ${i}: ${c.0}", std.text.join(wrap_text(c.0.clone(), c.1, c.2.clone()), "\x1f"), c.3.clone())
+    }
+
+    let token_cases: [(str, str, str, str, u64, str, str, str, str); 1] = [
+        ("aaaaaaaaaaaaaaaaaaaa", "", "", "", 10u64, "  ", "  ", " ", "  aaaaaaaa\x1f  aaaaaaaa\x1f  aaaa"),
+    ]
+    assert token_cases.len() == 1
+    for i in 0u64..token_cases.len() {
+        let c = token_cases[i]
+        let tokens: [str; 4] = [c.0.clone(), c.1.clone(), c.2.clone(), c.3.clone()]
+        std.test.assert_eq("wrap_tokens long token case ${i}: ${c.0}", std.text.join(wrap_tokens(tokens, c.4, c.5.clone(), c.6.clone(), c.7.clone()), "\x1f"), c.8.clone())
+    }
+}
+
+test "wrap_text_indents_every_line" {
+    let cases: [(str, u64, str, str); 2] = [
+        ("one two three four five six", 12u64, "  ", "  one two\x1f  three four\x1f  five six"),
+        ("alphabeta gamma delta epsilon", 10u64, "> ", "> alphabet\x1f> a gamma\x1f> delta\x1f> epsilon"),
+    ]
+    assert cases.len() == 2
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("wrap_text indent case ${i}: ${c.0}", std.text.join(wrap_text(c.0.clone(), c.1, c.2.clone()), "\x1f"), c.3.clone())
+    }
+
+    let token_cases: [(str, str, str, str, u64, str, str, str, str); 2] = [
+        ("one", "two", "three", "four", 10u64, "", "  ", " ", "one two\x1fthree\x1f  four"),
+        ("alpha", "beta", "gamma", "", 11u64, "  ", "    ", " ", "  alpha\x1f  beta\x1f    gamma"),
+    ]
+    assert token_cases.len() == 2
+    for i in 0u64..token_cases.len() {
+        let c = token_cases[i]
+        let tokens: [str; 4] = [c.0.clone(), c.1.clone(), c.2.clone(), c.3.clone()]
+        std.test.assert_eq("wrap_tokens indent case ${i}", std.text.join(wrap_tokens(tokens, c.4, c.5.clone(), c.6.clone(), c.7.clone()), "\x1f"), c.8.clone())
+    }
+}
+
+test "wrap_text_counts_wide_glyphs" {
+    // `textwrap` counts Unicode scalars, so three wide words fit in 9 chars.
+    // A CJK indent is four cells, so width 12 leaves the same 8 as two ASCII cells.
+    let cases: [(str, u64, str, str); 2] = [
+        ("\u{65E5}\u{672C} \u{65E5}\u{672C} \u{65E5}\u{672C}", 9u64, "",
+         "\u{65E5}\u{672C} \u{65E5}\u{672C} \u{65E5}\u{672C}"),
+        ("one two three four", 12u64, "\u{65E5}\u{672C}",
+         "\u{65E5}\u{672C}one two\x1f\u{65E5}\u{672C}three\x1f\u{65E5}\u{672C}four"),
+    ]
+    assert cases.len() == 2
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("wrap_text wide glyph case ${i}: ${c.2}", std.text.join(wrap_text(c.0.clone(), c.1, c.2.clone()), "\x1f"), c.3.clone())
+    }
+
+    // Token joining measures cells, so two wide tokens no longer fit in 8.
+    let token_cases: [(str, str, str, str, u64, str, str, str, str); 1] = [
+        ("\u{65E5}\u{672C}", "\u{65E5}\u{672C}", "", "", 8u64, "", "  ", " ", "\u{65E5}\u{672C}\x1f  \u{65E5}\u{672C}"),
+    ]
+    assert token_cases.len() == 1
+    for i in 0u64..token_cases.len() {
+        let c = token_cases[i]
+        let tokens: [str; 4] = [c.0.clone(), c.1.clone(), c.2.clone(), c.3.clone()]
+        std.test.assert_eq("wrap_tokens wide glyph case ${i}", std.text.join(wrap_tokens(tokens, c.4, c.5.clone(), c.6.clone(), c.7.clone()), "\x1f"), c.8.clone())
+    }
+}
+
+test "wrap_text_empty_text_keeps_a_line" {
+    let cases: [(str, u64, str, str); 3] = [
+        ("", 20u64, "  ", "  "),
+        ("a\n\nb", 20u64, "", "a\x1f\x1fb"),
+        ("   ", 10u64, "  ", "  "),
+    ]
+    assert cases.len() == 3
+    for i in 0u64..cases.len() {
+        let c = cases[i]
+        std.test.assert_eq("wrap_text empty case ${i}: ${c.0}", std.text.join(wrap_text(c.0.clone(), c.1, c.2.clone()), "\x1f"), c.3.clone())
+    }
+
+    let tokens: [str; 4] = ["", "  ", "ok", ""]
+    std.test.assert_eq("empty tokens are skipped", std.text.join(wrap_tokens(tokens, 10u64, "  ", "  ", " "), "\x1f"), "     ok")
+}

@@ -1,6 +1,259 @@
 /// Wrapping for phone cards.
+///
+/// Ports the helpers of `src/mobile/wrap.rs` (quotarev), which mirror Python's
+/// `textwrap` and `executable_ai-pace`'s `wrap_text`/`wrap_tokens`.
 namespace burncore
 
-pub fn wrap_text(text: str, width: u64, indent: str) -> Vec<str> { unported() }
+/// Python `str.expandtabs(8)`: tab stops are character columns, not cells.
+priv fn expand_tabs(text: str) -> str {
+    let out: str = ""
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < text.len {
+        let ch = std.text.decode_char(text, at)
+        at = at + ch.len
+        if ch.c == 9u32 {
+            let spaces: u64 = 8u64 - column % 8u64
+            for _ in 0u64..spaces { out.push(" ") }
+            column = column + spaces
+        } else if ch.c == 10u32 || ch.c == 13u32 {
+            out.push_scalar(ch.c)
+            column = 0u64
+        } else {
+            out.push_scalar(ch.c)
+            column = column + 1u64
+        }
+    }
+    out
+}
 
-pub fn wrap_tokens(tokens: [str], width: u64, indent: str, cont_indent: str, sep: str) -> Vec<str> { unported() }
+/// Python `_munge_whitespace`: expand tabs, then map ASCII whitespace to spaces.
+priv fn munge_whitespace(text: str) -> str {
+    let expanded = expand_tabs(text)
+    let out: str = ""
+    let at: u64 = 0
+    while at < expanded.len {
+        let ch = std.text.decode_char(expanded, at)
+        at = at + ch.len
+        if ch.c == 9u32 || ch.c == 10u32 || ch.c == 11u32 || ch.c == 12u32 || ch.c == 13u32 || ch.c == 32u32 {
+            out.push(" ")
+        } else {
+            out.push_scalar(ch.c)
+        }
+    }
+    out
+}
+
+/// Rust `char::is_whitespace`: the Unicode `White_Space` property.
+priv fn is_whitespace(c: u32) -> bool {
+    if c == 9u32 || c == 10u32 || c == 11u32 || c == 12u32 || c == 13u32 { return true }
+    if c == 32u32 || c == 133u32 || c == 160u32 || c == 5760u32 { return true }
+    if c >= 8192u32 && c <= 8202u32 { return true }
+    if c == 8232u32 || c == 8233u32 || c == 8239u32 || c == 8287u32 || c == 12288u32 { return true }
+    false
+}
+
+/// Python `_split` with `break_on_hyphens=False`: words and whitespace runs.
+priv fn split_chunks(text: str) -> Vec<str> {
+    let chunks: Vec<str> = []
+    let current: str = ""
+    let started: bool = false
+    let current_is_space: bool = false
+    let at: u64 = 0
+    while at < text.len {
+        let ch = std.text.decode_char(text, at)
+        at = at + ch.len
+        let is_space: bool = is_whitespace(ch.c)
+        if started && current_is_space != is_space {
+            chunks.push(std.mem.take(mut current))
+        }
+        started = true
+        current_is_space = is_space
+        current.push_scalar(ch.c)
+    }
+    if current.len != 0u64 { chunks.push(current) }
+    chunks
+}
+
+/// The number of Unicode scalars in `text` (Rust `chars().count()`).
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len {
+        let ch = std.text.decode_char(text, at)
+        at = at + ch.len
+        count = count + 1u64
+    }
+    count
+}
+
+/// The byte offset after the first `n` scalars of `text`.
+priv fn char_offset(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len && seen < n {
+        let ch = std.text.decode_char(text, at)
+        at = at + ch.len
+        seen = seen + 1u64
+    }
+    at
+}
+
+/// The first `n` scalars of `text`.
+priv fn prefix_chars(text: str, n: u64) -> str {
+    let end = char_offset(text, n)
+    text[0u64..end].clone()
+}
+
+/// `text` after its first `n` scalars.
+priv fn suffix_chars(text: str, n: u64) -> str {
+    let start = char_offset(text, n)
+    text[start..text.len].clone()
+}
+
+/// `text` without leading ASCII spaces (Rust `trim_start_matches(' ')`).
+priv fn strip_spaces(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len && text.byte(at) == 32u8 { at = at + 1u64 }
+    text[at..text.len].clone()
+}
+
+/// Python `_handle_long_word`, with `break_on_hyphens=False`.
+///
+/// The Rust source pushes the tail after the old chunk when the current line
+/// already has text, which re-processes the full word forever. Python replaces
+/// the chunk in that case, so this port replaces it in both branches.
+priv fn handle_long_word(mut chunks: Vec<str>, mut cur_line: Vec<str>, cur_len: u64, width: u64) {
+    let space_left: u64 = if width < 1u64 {
+        1u64
+    } else if cur_len >= width {
+        0u64
+    } else {
+        width - cur_len
+    }
+    let last: u64 = chunks.len() - 1u64
+    let chunk = chunks[last].clone()
+    let count = char_count(chunk)
+    let end: u64 = space_left
+    if end >= count { end = count - 1u64 }
+    let head = prefix_chars(chunk, end)
+    let tail = suffix_chars(chunk, end)
+    let _ = chunks.try_pop()
+    chunks.push(tail)
+    cur_line.push(head)
+}
+
+/// Python `textwrap.wrap(width, break_long_words=True, break_on_hyphens=False)`.
+priv fn textwrap_wrap(text: str, width: u64) -> Vec<str> {
+    let munged = munge_whitespace(text)
+    let chunks = split_chunks(munged)
+    chunks.reverse()
+    let lines: Vec<str> = []
+    while chunks.len() != 0u64 {
+        let cur_line: Vec<str> = []
+        let cur_len: u64 = 0
+        let indent: str = ""
+        let last = chunks.len() - 1u64
+        if lines.len() != 0u64 && chunks[last].trim().len == 0u64 {
+            let _ = chunks.try_pop()
+        }
+        while chunks.len() != 0u64 {
+            let last = chunks.len() - 1u64
+            let length = char_count(chunks[last])
+            if cur_len + length <= width {
+                cur_line.push(chunks[last].clone())
+                let _ = chunks.try_pop()
+                cur_len = cur_len + length
+            } else {
+                break
+            }
+        }
+        if chunks.len() != 0u64 {
+            let last = chunks.len() - 1u64
+            if char_count(chunks[last]) > width {
+                handle_long_word(mut chunks, mut cur_line, cur_len, width)
+            }
+        }
+        if cur_line.len() != 0u64 {
+            let last = cur_line.len() - 1u64
+            if cur_line[last].trim().len == 0u64 {
+                let _ = cur_line.try_pop()
+            }
+        }
+        if cur_line.len() != 0u64 {
+            let line: str = indent
+            line.push(std.text.join(cur_line, ""))
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+/// Python `wrap_text`: word-wrap one line so indented text never exceeds `width`.
+pub fn wrap_text(text: str, width: u64, indent: str) -> Vec<str> {
+    let indent_width = dwidth(indent)
+    let avail: u64 = if width > indent_width { width - indent_width } else { 0u64 }
+    if avail < 8u64 { avail = 8u64 }
+    let out: Vec<str> = []
+    let rows = std.text.split(text, "\n")
+    for i in 0u64..rows.len() {
+        let lines = textwrap_wrap(rows[i], avail)
+        if lines.len() == 0u64 {
+            out.push(indent.clone())
+            continue
+        }
+        for j in 0u64..lines.len() {
+            let line: str = indent.clone()
+            line.push(lines[j].clone())
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Python `wrap_tokens`: join short fields with separators, wrapping on overflow.
+pub fn wrap_tokens(tokens: [str], width: u64, indent: str, cont_indent: str, sep: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let current: str = ""
+    for i in 0u64..tokens.len {
+        let token = tokens[i].clone()
+        if token.len == 0u64 { continue }
+        if current.len == 0u64 {
+            current = token
+            continue
+        }
+        let probe: str = ""
+        if lines.len() == 0u64 { probe.push(indent) } else { probe.push(cont_indent) }
+        probe.push(current)
+        probe.push(sep)
+        probe.push(token)
+        if dwidth(probe) <= width {
+            current.push(sep)
+            current.push(token)
+        } else {
+            let line: str = indent.clone()
+            line.push(current)
+            lines.push(line)
+            current = token
+        }
+    }
+    if current.len != 0u64 {
+        let prefix: str = if lines.len() == 0u64 { indent.clone() } else { cont_indent.clone() }
+        let line: str = prefix
+        line.push(current)
+        lines.push(line)
+    }
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let line = lines[i].clone()
+        let stripped = strip_spaces(line)
+        let pad_by: u64 = line.len - stripped.len
+        if dwidth(line) <= width {
+            out.push(line)
+            continue
+        }
+        let wrapped = wrap_text(stripped, width, std.text.repeat(" ", pad_by))
+        for j in 0u64..wrapped.len() { out.push(wrapped[j].clone()) }
+    }
+    out
+}
