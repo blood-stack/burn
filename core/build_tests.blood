@@ -1,0 +1,36 @@
+/// `build` reproduces every recorded Python state (`tests/golden_state.rs`).
+namespace burncore
+
+test "build_matches_every_golden_state" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let tz = time.load_system("America/Toronto")?
+        let checked: u64 = 0u64
+        for case in cases {
+            let id = burngolden.text(case, "id")
+            let at = burngolden.text(case, "at")
+            let now_value = parse_ts(.Some(at))
+            if now_value is .None { std.test.fail_msg("$id: missing `at`") }
+            let now = now_value ?? 0.0
+            let usage = std.json.decode<UsageData>((case.get("inputs") ?? .Null).encode())?
+            let codex_model = (((case.get("state") ?? .Null).get("codex") ?? .Null).get("model") ?? .Null).as_str()
+            let free_flash = std.json.decode<FreeFlash>((case.get("free_flash") ?? .Null).encode())?
+            let got = std.json.Value.parse(std.json.encode(build(BuildInputs {
+                now: now,
+                tz: tz.clone(),
+                quota: case.get("quota") ?? .Null,
+                free_flash: .Some(free_flash),
+                usage: usage,
+                codex_model: codex_model,
+            })))?
+            let want = case.get("state") ?? .Null
+            // Python relabels the fixture wall clock as Toronto; every recorded `at` already
+            // carries Toronto's offset, so `parse_ts` yields the same unix seconds.
+            let diff = burngolden.json_diff(got, want) ?? ""
+            std.test.assert_eq("$id: state $diff", diff, "")
+            checked = checked + 1u64
+        }
+        assert checked == 28u64
+    }
+}

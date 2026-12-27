@@ -1,6 +1,135 @@
 /// Builds the whole state from quota, usage and the clock.
 namespace burncore
 
+/// One lane definition: provider, display name, unit and its `(id, label, pool)` windows.
+priv struct LaneSpec {
+    provider: str,
+    name: str,
+    unit: Option<str>,
+    windows: Vec<(str, str, Option<f64>)>,
+}
+
+/// Python `LANES` order is what the state emits, so keep it as a plain list.
+priv fn build_lane_specs() -> Vec<LaneSpec> {
+    [
+        LaneSpec {
+            provider: "claude",
+            name: "claude",
+            unit: .None,
+            windows: [
+                ("five_hour", "5h", .None),
+                ("seven_day", "7d", .None),
+                ("extra_usage", "extra $", .Some(20.0)),
+            ],
+        },
+        LaneSpec {
+            provider: "zai",
+            name: "z.ai",
+            unit: .Some("cr"),
+            windows: [
+                ("five_hour", "5h", .Some(2000.0)),
+                ("weekly", "7d", .Some(10000.0)),
+            ],
+        },
+        LaneSpec {
+            provider: "opencode-go",
+            name: "oc",
+            unit: .Some("$"),
+            windows: [
+                ("rolling", "5h", .Some(20.0)),
+                ("weekly", "7d", .Some(50.0)),
+                ("monthly", "30d", .Some(100.0)),
+            ],
+        },
+        LaneSpec {
+            provider: "opendesign",
+            name: "od",
+            unit: .Some("$"),
+            windows: [("rolling_7d", "7d", .Some(OPENDESIGN_POOL_7D_USD))],
+        },
+        LaneSpec {
+            provider: "codex",
+            name: "codex",
+            unit: .None,
+            windows: [
+                ("five_hour", "5h", .None),
+                ("weekly", "7d", .None),
+                ("window:720h", "720h", .None),
+            ],
+        },
+        LaneSpec {
+            provider: "agy",
+            name: "agy",
+            unit: .None,
+            windows: [
+                ("gemini_5h", "Gemini 5h", .None),
+                ("gemini_weekly", "Gemini 7d", .None),
+                ("claude_gpt_5h", "Claude/GPT 5h", .None),
+                ("claude_gpt_weekly", "Claude/GPT 7d", .None),
+                ("gemini_argon_5h", "Argon 5h", .None),
+                ("gemini_argon_weekly", "Argon 7d", .None),
+            ],
+        },
+    ]
+}
+
+/// Python `SEVERITY.get(status, 2)`.
+priv fn severity(status: str) -> i64 {
+    if status == "USE NOW (EXPIRING)" { return 0i64 }
+    if status == "SURPLUS" { return 1i64 }
+    if status == "THROTTLE" { return 3i64 }
+    2i64
+}
+
+/// Rust's lane sort key: a window with a burn multiple sorts above one without.
+priv fn window_key(metric: LaneWindow) -> (bool, f64, i64) {
+    (metric.burn_multiple.is_some(), metric.burn_multiple ?? 0.0, severity(metric.status))
+}
+
+/// The first provider object of `quota.providers` named `name`.
+priv fn quota_provider(quota: std.json.Value, name: str) -> Option<std.json.Value> {
+    match field(quota, "providers") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items[i].clone()
+                if str_at(item, "provider") is .Some(found) && found == name { return .Some(item) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Python `rem(pid, wid)`: the raw `percentRemaining` of a quota window.
+priv fn provider_remaining(quota: std.json.Value, provider: str, window: str) -> Option<f64> {
+    match quota_provider(quota, provider) {
+        .Some(item) => match field(item, "windows") {
+            .Some(.List { items }) => {
+                for i in 0u64..items.len() {
+                    let win = items[i].clone()
+                    if str_at(win, "id") is .Some(id) && id == window {
+                        if num_at(win, "percentRemaining") is .Some(remaining) { return .Some(remaining) }
+                    }
+                }
+                .None
+            }
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+/// Python `lane_metric(pid, wid)`: the first matching lane window.
+priv fn lane_metric(lanes: Vec<Lane>, provider: str, window: str) -> Option<LaneWindow> {
+    for i in 0u64..lanes.len() {
+        if lanes[i].provider != provider { continue }
+        for j in 0u64..lanes[i].windows.len() {
+            if lanes[i].windows[j].id == window { return .Some(lanes[i].windows[j].clone()) }
+        }
+    }
+    .None
+}
+
 pub struct BuildInputs {
     /// Unix seconds.
     now: f64,
@@ -13,4 +142,486 @@ pub struct BuildInputs {
     codex_model: Option<str>,
 }
 
-pub fn build(inputs: BuildInputs) -> State { unported() }
+/// Python `_projected_exhaustion`: the runway status of a quota semantics row.
+priv fn runway_status(item: std.json.Value) -> Option<str> {
+    match field(item, "runway") {
+        .Some(runway) => str_at(runway, "status"),
+        .None => .None,
+    }
+}
+
+/// `datetime.fromtimestamp(ts, TORONTO).strftime("%a %Y-%m-%d %H:%M %Z")`.
+priv fn toronto_text(now: f64, tz: time.TimeZone) -> str {
+    let stamp = stamp_of(now)
+    let text = std.time.format_civil(tz.date_time_at(stamp), "%a %Y-%m-%d %H:%M")
+    let secs = floor_div(stamp.ns, 1_000_000_000i64)
+    let info = tz.offset_at(secs)
+    text.push(" ")
+    text.push(info.abbrev)
+    text
+}
+
+/// `datetime.fromtimestamp(ts, TORONTO).hour`.
+priv fn local_hour(now: f64, tz: time.TimeZone) -> u8 {
+    tz.date_time_at(stamp_of(now)).time.hour
+}
+
+/// Python `build`: quota + local usage -> the complete state payload.
+pub fn build(inputs: BuildInputs) -> State {
+    let now = inputs.now
+    let flash_source = inputs.free_flash.clone()
+    let free_flash = match flash_source {
+        .Some(flash) => flash,
+        .None => FreeFlash {
+            enabled: true,
+            source: "default",
+            reason: .Some("free Flash enabled (direct build)"),
+            limits: .None,
+            quota: .None,
+            catalog_source: .None,
+        },
+    }
+    let free_enabled = free_flash.enabled
+
+    let go_flash_available = inputs.usage.go_flash.available
+    let opendesign_spend = inputs.usage.opendesign.spend_7d_usd
+
+    let lanes: Vec<Lane> = []
+    for spec in build_lane_specs() {
+        if spec.provider == "opendesign" {
+            let eco_remaining = std.num.max(0.0, 100.0 * (OPENDESIGN_POOL_7D_USD - opendesign_spend) / OPENDESIGN_POOL_7D_USD)
+            let eco_days_left = 7.0
+            let eco_sustain = eco_remaining / eco_days_left
+            let eco_rate = (100.0 - eco_remaining) / eco_days_left
+            let eco_burn: Option<f64> = if eco_sustain > 0.0 { .Some(eco_rate / eco_sustain) } else { .None }
+            let first_ts: Option<f64> = .None
+            for i in 0u64..inputs.usage.opendesign.events.len() {
+                let ts = inputs.usage.opendesign.events[i].ts
+                if first_ts is .Some(earliest) { if ts < earliest { first_ts = .Some(ts) } } else { first_ts = .Some(ts) }
+            }
+            let eco_reset_ts: Option<f64> = match first_ts {
+                .Some(ts) => .Some(ts + 7.0 * 86_400.0),
+                .None => .None,
+            }
+            let defined_reset: Option<f64> = match eco_reset_ts {
+                .Some(ts) => if ts <= now { .None } else { .Some(ts) },
+                .None => .None,
+            }
+            let eco_status: str = if eco_burn is .Some(burn) && burn < 0.85 {
+                "SURPLUS"
+            } else if eco_burn is .Some(burn) && burn > 1.25 {
+                "THROTTLE"
+            } else {
+                "ON PACE"
+            }
+            let eco_resets_in: str = match defined_reset {
+                .Some(ts) => "in ${human_duration(.Some(ts - now))}",
+                .None => human_duration(.None),
+            }
+            let eco_window = LaneWindow {
+                id: "rolling_7d",
+                label: "7d",
+                remaining_pct: round_to(eco_remaining, 6u64),
+                resets_in: eco_resets_in,
+                resets_in_seconds: match defined_reset {
+                    .Some(ts) => .Some((ts - now).to_i64()),
+                    .None => .None,
+                },
+                resets_at: match defined_reset {
+                    .Some(ts) => .Some(local_iso(ts, inputs.tz)),
+                    .None => .None,
+                },
+                days_left: .Some(eco_days_left),
+                sustain_pct_day: .Some(round_to(eco_sustain, 6u64)),
+                sustain_abs_day: .Some(round_to((OPENDESIGN_POOL_7D_USD - opendesign_spend) / eco_days_left, 6u64)),
+                unit: .Some("$"),
+                burn_multiple: eco_burn,
+                pool: .Some(OPENDESIGN_POOL_7D_USD),
+                resets_ts: .None,
+                status: eco_status.clone(),
+                local_spend_usd: .Some(round_to(opendesign_spend, 6u64)),
+                manual_check: .Some(true),
+                pace_source: .Some("local-opendesign"),
+                spent: .None,
+                projected_remaining_pct: .None,
+            }
+            lanes.push(Lane {
+                provider: spec.provider.clone(),
+                name: spec.name.clone(),
+                available: true,
+                windows: [eco_window],
+                status: eco_status,
+                exhausted_before_reset: .None,
+                local_spend: .Some(LaneLocalSpend {
+                    available: inputs.usage.opendesign.available,
+                    spend_7d_usd: round_to(opendesign_spend, 6u64),
+                    pool_7d_usd: OPENDESIGN_POOL_7D_USD,
+                    events: inputs.usage.opendesign.events.len().to_i64(),
+                    manual_check: true,
+                }),
+            })
+            continue
+        }
+
+        let provider = quota_provider(inputs.quota, spec.provider)
+        let lane = Lane {
+            provider: spec.provider.clone(),
+            name: spec.name.clone(),
+            available: provider.is_some(),
+            windows: [],
+            status: "",
+            exhausted_before_reset: .None,
+            local_spend: .None,
+        }
+        match provider {
+            .Some(prov) => {
+                let projected: Vec<std.json.Value> = []
+                match field(prov, "quotaSemantics") {
+                    .Some(semantics) => match field(semantics, "effectiveAvailability") {
+                        .Some(.List { items }) => {
+                            for i in 0u64..items.len() {
+                                let item = items[i].clone()
+                                if runway_status(item) is .Some(state) && state == "projected_exhaustion" {
+                                    projected.push(item)
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    .None => {}
+                }
+
+                let early_ids: Vec<str> = []
+                let exhausted_ids: Vec<str> = []
+                for i in 0u64..projected.len() {
+                    let item = projected[i].clone()
+                    let confidence = str_at(item, "projectionConfidence") ?? ""
+                    match str_at(item, "limitingWindowId") {
+                        .Some(limiting) => if confidence == "early" { early_ids.push(limiting) } else { exhausted_ids.push(limiting) },
+                        .None => {}
+                    }
+                }
+
+                let windows: Vec<std.json.Value> = []
+                match field(prov, "windows") {
+                    .Some(.List { items }) => {
+                        for i in 0u64..items.len() { windows.push(items[i].clone()) }
+                    }
+                    _ => {}
+                }
+
+                for i in 0u64..windows.len() {
+                    let win = windows[i].clone()
+                    let wid = str_at(win, "id") ?? ""
+                    let label: str = ""
+                    let pool: Option<f64> = .None
+                    let known = false
+                    if spec.provider == "agy" && wid.starts_with("model:") {
+                        label = str_at(win, "label") ?? ""
+                        if label.len == 0u64 { label = wid[6u64..wid.len].clone() }
+                        known = true
+                    } else {
+                        for k in 0u64..spec.windows.len() {
+                            let entry = spec.windows[k]
+                            if entry.0 == wid {
+                                label = entry.1.clone()
+                                pool = entry.2
+                                known = true
+                                break
+                            }
+                        }
+                    }
+                    if !known { continue }
+
+                    let found = window_metric(win, label, pool, spec.unit, now, inputs.tz)
+                    let .Some(metric) = found else { continue }
+
+                    let early_projection = match field(win, "pace") {
+                        .Some(pace) => match str_at(pace, "projectionConfidence") {
+                            .Some(confidence) => confidence == "early",
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    if early_ids.contains(wid) || early_projection {
+                        let damped = early_burn_multiple(win, metric, now)
+                        metric.burn_multiple = damped
+                    }
+                    if num_at(win, "spentUsd") is .Some(spent) {
+                        let limit = num_at(win, "limitUsd") ?? 0.0
+                        let text: str = "$"
+                        text.push(std.text.fmt_f64_fixed_ties_even(spent, 2u64))
+                        text.push("/")
+                        text.push(std.text.fmt_f64_fixed_ties_even(limit, 0u64))
+                        text.push(" spent")
+                        metric.spent = .Some(text)
+                    }
+                    if spec.provider == "opencode-go" && go_flash_available {
+                        if go_flash_burn_multiple(metric, inputs.usage.go_flash.events, now) is .Some(flash_burn) {
+                            let quota_burn = metric.burn_multiple
+                            if quota_burn is .None || flash_burn >= (quota_burn ?? 0.0) {
+                                metric.burn_multiple = .Some(round_to(flash_burn, 4u64))
+                                metric.pace_source = .Some("1214")
+                            } else {
+                                metric.pace_source = .Some("quota")
+                            }
+                        }
+                    }
+                    if spec.provider == "claude" && metric.burn_multiple.is_none() && inputs.usage.claude.available {
+                        if claude_local_pace(metric, inputs.usage.claude.events, now) is .Some(pace) {
+                            metric.burn_multiple = .Some(round_to(pace.burn_multiple, 4u64))
+                            metric.projected_remaining_pct = .Some(round_to(pace.projected_remaining_pct, 1u64))
+                            metric.pace_source = .Some("local-claude")
+                        }
+                    }
+                    if metric.resets_in == DASH && wid == "extra_usage" {
+                        metric.status = "INFO"
+                    } else {
+                        let exhausted = metric.remaining_pct <= 0.0 || exhausted_ids.contains(wid)
+                        let status = classify(metric, exhausted)
+                        metric.status = status
+                    }
+                    lane.windows.push(metric)
+                }
+
+                let visible: Vec<u64> = []
+                for i in 0u64..lane.windows.len() {
+                    if lane.windows[i].status != "INFO" { visible.push(i) }
+                }
+                let has_throttle = false
+                for i in 0u64..visible.len() {
+                    if lane.windows[visible[i]].status == "THROTTLE" { has_throttle = true }
+                }
+                if has_throttle {
+                    lane.status = "THROTTLE"
+                } else if visible.len() != 0u64 || lane.windows.len() != 0u64 {
+                    let candidates: Vec<u64> = []
+                    if visible.len() != 0u64 {
+                        for i in 0u64..visible.len() { candidates.push(visible[i]) }
+                    } else {
+                        for i in 0u64..lane.windows.len() { candidates.push(i) }
+                    }
+                    let worst = candidates[0]
+                    let worst_key = window_key(lane.windows[worst])
+                    for k in 1u64..candidates.len() {
+                        let candidate = candidates[k]
+                        let candidate_key = window_key(lane.windows[candidate])
+                        if candidate_key > worst_key {
+                            worst = candidate
+                            worst_key = candidate_key
+                        }
+                    }
+                    let status = lane.windows[worst].status.clone()
+                    lane.status = status
+                } else {
+                    lane.status = "UNKNOWN"
+                }
+                let exhausted_before = false
+                for i in 0u64..lane.windows.len() {
+                    if exhausted_ids.contains(lane.windows[i].id.clone()) { exhausted_before = true }
+                }
+                lane.exhausted_before_reset = .Some(exhausted_before)
+            }
+            .None => {
+                lane.status = "UNKNOWN"
+            }
+        }
+        lanes.push(lane)
+    }
+
+    let zai_five_hour = provider_remaining(inputs.quota, "zai", "five_hour")
+    let zai_weekly = provider_remaining(inputs.quota, "zai", "weekly")
+    let go_metric = lane_metric(lanes, "opencode-go", "monthly")
+    let go_remaining: Option<f64> = .None
+    let go_sustain_pct: Option<f64> = .None
+    let go_sustain_abs: Option<f64> = .None
+    if go_metric is .Some(metric) {
+        go_remaining = .Some(metric.remaining_pct)
+        go_sustain_pct = metric.sustain_pct_day
+        go_sustain_abs = metric.sustain_abs_day
+    }
+    let go_free = match go_remaining { .Some(remaining) => remaining < 15.0, .None => false }
+    let peak = is_zai_peak(now, inputs.tz)
+    let zai_five_ok = match zai_five_hour { .Some(remaining) => remaining > 30.0, .None => false }
+    let zai_weekly_ok = match zai_weekly { .Some(remaining) => remaining > 15.0, .None => true }
+    let zai_ok = !peak && zai_five_ok && zai_weekly_ok
+
+    let go_burn: Option<f64> = .None
+    if go_metric is .Some(metric) {
+        if metric.days_left is .Some(days_left) {
+            let elapsed = calendar_month_elapsed_days(metric, now) ?? (30.0 - days_left)
+            if elapsed > 0.05 { go_burn = .Some((100.0 - metric.remaining_pct) / elapsed) }
+        }
+    }
+    let go_throttled = false
+    for i in 0u64..lanes.len() {
+        if lanes[i].provider == "opencode-go" && lanes[i].status == "THROTTLE" { go_throttled = true }
+    }
+    let go_below_20 = match go_remaining { .Some(remaining) => remaining < 20.0, .None => false }
+    let prefer_opendesign = go_throttled || go_below_20
+    let go_pressure: Option<str> = if go_throttled {
+        .Some("throttled")
+    } else if go_below_20 {
+        .Some("below 20% 30d remaining")
+    } else {
+        .None
+    }
+
+    let text_model = if free_enabled { FREE_FLASH } else if zai_ok { ZAI } else { GO_FLASH }
+    let vision_model = if zai_ok { ZAI } else { FREE_VISION }
+
+    let claude_weekly = provider_remaining(inputs.quota, "claude", "seven_day")
+    let claude_weekly_low = match claude_weekly { .Some(remaining) => remaining < 15.0, .None => false }
+    let planning_cmd: str = if claude_weekly_low {
+        "opencode run --model zai-coding-plan/glm-5.4 --variant high"
+    } else if local_hour(now, inputs.tz) < 15u8 {
+        "claude --model opus --effort high -p"
+    } else {
+        "claude --model sonnet --effort low -p (or glm-5.4 high single-shot)"
+    }
+    let planning_model: str = if planning_cmd.contains("glm") {
+        GO_FLASH
+    } else if planning_cmd.contains("sonnet") {
+        "claude/sonnet"
+    } else {
+        "claude/opus"
+    }
+
+    let roles = Roles {
+        primary_swarm: RolePrimarySwarm {
+            model: OPENDESIGN_ECO.clone(),
+            role: "Primary swarm / ds-1214",
+            command: "opencode --model $OPENDESIGN_ECO",
+            recommended: prefer_opendesign,
+            reason: go_pressure.clone(),
+        },
+        editor: RoleEditor {
+            model: OPENDESIGN_ECO.clone(),
+            abbr: "oc",
+            command: "opencode --model $OPENDESIGN_ECO",
+        },
+        planning: RolePlanning {
+            model: planning_model.clone(),
+            command: planning_cmd.clone(),
+        },
+        vision: RoleVision {
+            model: vision_model.clone(),
+            command: if vision_model == ZAI {
+                "opencode run --model $ZAI --variant low"
+            } else {
+                "opencode run --model $FREE_VISION"
+            },
+        },
+        overflow: RoleOverflow {
+            model: OPENDESIGN_ECO.clone(),
+            command: "opencode --model $OPENDESIGN_ECO",
+        },
+    }
+
+    let warnings: Vec<Warning> = []
+    for i in 0u64..lanes.len() {
+        if lanes[i].status == "THROTTLE" {
+            let lane_name = lanes[i].name.clone()
+            warnings.push(Warning { text: "THROTTLE $lane_name" })
+        }
+    }
+
+    let kimi_bench = build_kimi_bench(now, inputs.quota, inputs.usage.workload)
+    let free_pool = free_pool_summary(free_flash, now)
+    let zen_free = ZenFree {
+        text: FREE_FLASH.clone(),
+        vision: FREE_VISION.clone(),
+        cost: "$0",
+        limits: free_flash.limits.clone(),
+        quota: free_flash.quota.clone(),
+    }
+
+    State {
+        schema_version: 3,
+        generated_at: iso_ts(now),
+        generated_ts: now,
+        toronto: toronto_text(now, inputs.tz),
+        zai_window: if peak { "peak (1x)" } else { "off-peak (0.5x)" },
+        zai_offpeak: !peak,
+        zai_eligible: zai_ok,
+        thresholds: Thresholds {
+            zai_5h_rem_pct: 30,
+            zai_weekly_rem_pct: 15,
+            go_free_tier_below_monthly_pct: 15,
+            go_daily_burn_pct: 3.3,
+        },
+        opencode_go: OpenCodeGo {
+            monthly_remaining_pct: go_remaining,
+            daily_burn_pct: go_burn,
+            sustainable_pct_day: go_sustain_pct,
+            sustainable_usd_day: go_sustain_abs,
+            free_tier: go_free,
+            throttled: go_throttled,
+            interactive_model: OPENDESIGN_ECO.clone(),
+        },
+        opendesign: OpenDesign {
+            model: OPENDESIGN_ECO.clone(),
+            role: "Primary swarm / ds-1214",
+            monthly_plan_usd: 290.0,
+            eco_pool_7d_usd: OPENDESIGN_POOL_7D_USD,
+            no_5h_rolling_cap: true,
+            concurrency: 20,
+            top_credits_monthly_usd: 20.0,
+            top_credits_window_free: true,
+            top_credits_separate_wallet: true,
+            cost_first_month_usd: 16.0,
+            cost_first_month_cad_billed: 23.99,
+            cost_regular_usd: 20.0,
+            cost_regular_cad_billed: 29.99,
+            spend_7d_usd: round_to(opendesign_spend, 6u64),
+            pool_7d_usd: OPENDESIGN_POOL_7D_USD,
+            spend_source: "local opencode.db (rolling 7d)",
+            manual_check: true,
+            recommended: prefer_opendesign,
+            reason: go_pressure.clone(),
+        },
+        kimi_bench: kimi_bench,
+        codex: Codex { model: inputs.codex_model.clone() },
+        lanes: lanes,
+        zen_free: zen_free,
+        free_flash: free_flash,
+        free_pool: free_pool,
+        roles: roles,
+        recommendations: Recommendations {
+            editor_quick_coding: RecommendationEditor {
+                abbr: "oc",
+                model: OPENDESIGN_ECO.clone(),
+            },
+            feature_slice: RecommendationFeatureSlice {
+                model: text_model.clone(),
+                note: "<=15 turns, <50k ctx; Z.ai only off-peak with 5h>30% and weekly>15%",
+            },
+            vision: RecommendationVision {
+                model: vision_model.clone(),
+                note: "never opencode-go/gemini-4-argon for resumes",
+            },
+            architecture: RecommendationArchitecture {
+                model: planning_cmd.clone(),
+            },
+            firstmate: RecommendationFirstmate {
+                text_model: text_model.clone(),
+                vision_model: vision_model.clone(),
+                text_command: text_model,
+            },
+            primary_swarm: RecommendationPrimarySwarm {
+                model: if prefer_opendesign { OPENDESIGN_ECO.clone() } else { GO_FLASH.clone() },
+                recommended_model: OPENDESIGN_ECO.clone(),
+                role: "Primary swarm / ds-1214",
+                recommended: prefer_opendesign,
+                reason: go_pressure.clone(),
+                note: "Use $OPENDESIGN_ECO when oc is throttled or below 20% 30d remaining",
+            },
+            opendesign_go_plus: RecommendationOpenDesignGoPlus {
+                model: OPENDESIGN_ECO.clone(),
+                recommended: prefer_opendesign,
+                reason: go_pressure,
+            },
+        },
+        warnings: warnings,
+    }
+}
