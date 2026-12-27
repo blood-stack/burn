@@ -1,6 +1,6 @@
 # burn: Blood rewrite of quotarev
 
-Status: approved 2026-12-26. `bootstrap`, `sqlite-gate` and `stubs` are done; `width` is merged. Paused 2026-12-26 for approval of the one-worker schedule. Next: `pace`.
+Status: approved 2026-12-26. `bootstrap`, `sqlite-gate` and `stubs` are done; `width` and stage 2 are merged. Stage 1 state and all 952 rendered frames match. Next: `context` (stage 3).
 
 ## Context
 
@@ -257,7 +257,7 @@ merged. The order meets every "Needs" and puts the two largest ports (`build`, `
 
 - [x] `width` (`167d9a1`)
 - [x] Stage 1 — all 28 golden states match (`pace`, `usage`, `quota`, `bench`, `build`)
-- [ ] Stage 2
+- [x] Stage 2 — all 952 rendered frames match (`text`, `style`, `wrap`, `rows`, `bench-render`, `cards`, `wide`)
 - [ ] Stage 3
 - [ ] Stage 4
 - [ ] Stage 5

@@ -126,7 +126,7 @@ Mirrors the schedule in [`plans/burn.md`](plans/burn.md); one card at a time, ea
 - [x] Types, numeric helpers and stubs
 - [x] Width table
 - [ ] Stage 1 — state: `pace`, `usage`, `quota`, `bench`, `build` (all 28 Python states)
-- [ ] Stage 2 — screens: `text`, `style`, `wrap`, `rows`, `bench-render`, `cards`, `wide` (all 952 frames)
+- [x] Stage 2 — screens: `text`, `style`, `wrap`, `rows`, `bench-render`, `cards`, `wide` (all 952 frames)
 - [ ] Stage 3 — output: `context`, `dumps`, `tween`
 - [ ] Stage 4 — data: `args`, `paths`, `term`, `db`, `claude-parse`, `claude-cache`, `cache`, `snapshot`
 - [ ] Stage 5 — app: `paint`, `watch`, `main` (19 CLI cases, no flash)
