@@ -1,0 +1,542 @@
+/// Pace parity with `src/pace.rs` and its Python-recorded expectations.
+namespace burncore
+
+/// Every `LaneWindow` field so a case can override only what it exercises.
+priv const BASE_WINDOW: str = r#"{"id":"window","label":"","remaining_pct":0.0,"resets_in":"\u2014","resets_in_seconds":null,"resets_at":null,"days_left":null,"sustain_pct_day":null,"sustain_abs_day":null,"unit":null,"burn_multiple":null,"pool":null,"resets_ts":null,"status":"","local_spend_usd":null,"manual_check":null,"pace_source":null,"spent":null,"projected_remaining_pct":null}"#
+
+priv struct PaceWindowSpec { id: str, label: str, pool: Option<f64> }
+
+priv struct PaceLaneSpec { provider: str, unit: Option<str>, windows: Vec<PaceWindowSpec> }
+
+priv struct PaceEntry { provider: str, window: str, raw: std.json.Value, metric: LaneWindow }
+
+/// Python `LANES` in order, with `opendesign` skipped as the golden generator does.
+priv fn lane_specs() -> Vec<PaceLaneSpec> {
+    [
+        PaceLaneSpec {
+            provider: "claude"
+            unit: .None
+            windows: [
+                PaceWindowSpec { id: "five_hour", label: "5h", pool: .None },
+                PaceWindowSpec { id: "seven_day", label: "7d", pool: .None },
+                PaceWindowSpec { id: "extra_usage", label: "extra $", pool: .Some(20.0) },
+            ]
+        },
+        PaceLaneSpec {
+            provider: "zai"
+            unit: .Some("cr")
+            windows: [
+                PaceWindowSpec { id: "five_hour", label: "5h", pool: .Some(2000.0) },
+                PaceWindowSpec { id: "weekly", label: "7d", pool: .Some(10000.0) },
+            ]
+        },
+        PaceLaneSpec {
+            provider: "opencode-go"
+            unit: .Some("$")
+            windows: [
+                PaceWindowSpec { id: "rolling", label: "5h", pool: .Some(20.0) },
+                PaceWindowSpec { id: "weekly", label: "7d", pool: .Some(50.0) },
+                PaceWindowSpec { id: "monthly", label: "30d", pool: .Some(100.0) },
+            ]
+        },
+        PaceLaneSpec {
+            provider: "codex"
+            unit: .None
+            windows: [
+                PaceWindowSpec { id: "five_hour", label: "5h", pool: .None },
+                PaceWindowSpec { id: "weekly", label: "7d", pool: .None },
+                PaceWindowSpec { id: "window:720h", label: "720h", pool: .None },
+            ]
+        },
+        PaceLaneSpec {
+            provider: "agy"
+            unit: .None
+            windows: [
+                PaceWindowSpec { id: "gemini_5h", label: "Gemini 5h", pool: .None },
+                PaceWindowSpec { id: "gemini_weekly", label: "Gemini 7d", pool: .None },
+                PaceWindowSpec { id: "claude_gpt_5h", label: "Claude/GPT 5h", pool: .None },
+                PaceWindowSpec { id: "claude_gpt_weekly", label: "Claude/GPT 7d", pool: .None },
+                PaceWindowSpec { id: "gemini_argon_5h", label: "Argon 5h", pool: .None },
+                PaceWindowSpec { id: "gemini_argon_weekly", label: "Argon 7d", pool: .None },
+            ]
+        },
+    ]
+}
+
+priv fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn jnum(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+
+priv fn jint(x: i64) -> std.json.Value { std.json.Value.from_i64(x) }
+
+priv fn jbool(x: bool) -> std.json.Value { .Bool { value: x } }
+
+priv fn joptnum(x: Option<f64>) -> std.json.Value {
+    match x { .Some(v) => std.json.Value.from_f64(v), .None => .Null }
+}
+
+priv fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0u64..items.len() { b.push(items[i].clone()) }
+    .List { items: b }
+}
+
+priv fn obj_str(v: std.json.Value, key: str) -> Option<str> {
+    let found = try { v.get(key)? } catch { NotFound { .. } => return .None }
+    found.as_str()
+}
+
+/// A `LaneWindow` decoded from `BASE_WINDOW` with `extras`'s members applied.
+priv fn win(extras: str) -> LaneWindow fails { std.json.Bad } {
+    let base = std.json.Value.parse(BASE_WINDOW)?
+    let over = std.json.Value.parse("{$extras}")?
+    let merged = merge(base, over)
+    std.json.decode<LaneWindow>(std.json.encode(merged))?
+}
+
+priv fn merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    match over {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            match base {
+                .Object { keys: base_keys, values: base_values } => {
+                    for i in 0u64..base_keys.len() {
+                        let kept = try { over.get(base_keys[i])? } catch {
+                            NotFound { .. } => base_values[i].clone(),
+                        }
+                        out.push(base_keys[i], kept)
+                    }
+                }
+                _ => {}
+            }
+            out.finish()
+        }
+        _ => base,
+    }
+}
+
+/// Every `[ts, cost]` pair of a golden events array.
+priv fn events_from(v: std.json.Value) -> Vec<Event> {
+    let out: Vec<Event> = []
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let pair = items[i].clone()
+                match pair {
+                    .List { items: ps } => {
+                        if ps.len() == 2u64 {
+                            let ts = ps[0].clone().as_f64() ?? 0.0
+                            let cost = ps[1].clone().as_f64() ?? 0.0
+                            out.push(Event { ts, cost })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The first provider of the recording named `name`.
+priv fn find_provider(providers: std.json.Value, name: str) -> Option<std.json.Value> {
+    match providers {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let p = items[i].clone()
+                if obj_str(p, "provider") is .Some(found) && found == name {
+                    return .Some(p)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// The `(label, pool)` of a known window id in one lane spec.
+priv fn spec_window(spec: PaceLaneSpec, id: str) -> Option<(str, Option<f64>)> {
+    for w in spec.windows {
+        if w.id == id { return .Some((w.label.clone(), w.pool)) }
+    }
+    .None
+}
+
+/// Mirrors the golden generator's `_lane_windows` walk.
+priv fn window_entries(quota: std.json.Value, now: f64, tz: time.TimeZone) -> Vec<PaceEntry> {
+    let entries: Vec<PaceEntry> = []
+    let providers: std.json.Value = try { quota.get("providers")? } catch { NotFound { .. } => .Null }
+    let specs = lane_specs()
+    for spec in specs {
+        let found = find_provider(providers, spec.provider)
+        if found is .None { continue }
+        let p = found ?? .Null
+        let windows: std.json.Value = try { p.get("windows")? } catch { NotFound { .. } => .Null }
+        match windows {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let window = items[i].clone()
+                    let id = obj_str(window, "id")
+                    if id is .None { continue }
+                    let id_text = id ?? ""
+                    let label: str = ""
+                    let pool: Option<f64> = .None
+                    if spec.provider == "agy" && id_text.starts_with("model:") {
+                        let fallback = id_text[6..].clone()
+                        match obj_str(window, "label") {
+                            .Some(text) => if text.len > 0u64 { label = text } else { label = fallback }
+                            .None => label = fallback
+                        }
+                    } else {
+                        let known = spec_window(spec, id_text)
+                        if known is .None { continue }
+                        let (text, amount) = known ?? ("", .None)
+                        label = text
+                        pool = amount
+                    }
+                    match window_metric(window, label, pool, spec.unit, now, tz) {
+                        .Some(m) => entries.push(PaceEntry {
+                            provider: spec.provider.clone()
+                            window: id_text.clone()
+                            raw: window.clone()
+                            metric: m
+                        })
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// Serializes a metric as the golden file records `window_metric`.
+priv fn metric_value(metric: LaneWindow) -> std.json.Value fails { std.json.Bad } {
+    let encoded = std.json.Value.parse(std.json.encode(metric))?
+    match encoded {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0u64..keys.len() {
+                if keys[i] == "status" { out.push("status", .Null) } else { out.push(keys[i], values[i].clone()) }
+            }
+            out.finish()
+        }
+        _ => encoded,
+    }
+}
+
+priv fn opt_claude_pace(x: Option<ClaudeLocalPace>) -> std.json.Value fails { std.json.Bad } {
+    match x {
+        .Some(p) => std.json.Value.parse(std.json.encode(p))?
+        .None => .Null
+    }
+}
+
+priv fn check(id: str, name: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    std.test.assert_eq("$id: $name", burngolden.json_diff(got, want) ?? "", "")
+}
+
+priv fn close(got: f64, want: f64) -> bool {
+    std.f64.abs(got - want) <= 1e-9 * std.num.max(1.0, std.f64.abs(want))
+}
+
+test "golden pace helpers match python" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        for case in cases {
+            let id = burngolden.text(case, "id")
+            let at = burngolden.text(case, "at")
+            let now_value = parse_ts(.Some(at))
+            if now_value is .None { std.test.fail_msg("$id: no at") }
+            let now = now_value ?? 0.0
+            let quota = case.get("quota") ?? .Null
+            let inputs = case.get("inputs") ?? .Null
+            let go_flash = inputs.get("go_flash") ?? .Null
+            let claude = inputs.get("claude") ?? .Null
+            let go_events = events_from(go_flash.get("events") ?? .Null)
+            let claude_events = events_from(claude.get("events") ?? .Null)
+            let helpers = case.get("helpers") ?? .Null
+
+            let entries = window_entries(quota, now, tz)
+            let windows: Vec<std.json.Value> = []
+            let go_entries: Vec<std.json.Value> = []
+            let claude_entries: Vec<std.json.Value> = []
+            let first_reset = reset_display(entries[0].metric)
+            for entry in entries {
+                let item = std.json.object()
+                item.push("provider", jstr(entry.provider))
+                item.push("window", jstr(entry.window))
+                item.push("metric", metric_value(entry.metric)?)
+                item.push("reset_display", jstr(reset_display(entry.metric)))
+                item.push("early_burn_multiple", joptnum(early_burn_multiple(entry.raw, entry.metric, now)))
+                windows.push(item.finish())
+                if entry.provider == "opencode-go" {
+                    let go = std.json.object()
+                    go.push("window", jstr(entry.window))
+                    go.push("burn", joptnum(go_flash_burn_multiple(entry.metric, go_events, now)))
+                    go_entries.push(go.finish())
+                }
+                if entry.provider == "claude" {
+                    let claude_row = std.json.object()
+                    claude_row.push("window", jstr(entry.window))
+                    claude_row.push("pace", opt_claude_pace(claude_local_pace(entry.metric, claude_events, now))?)
+                    claude_entries.push(claude_row.finish())
+                }
+            }
+
+            let human: Vec<std.json.Value> = []
+            match helpers.get("human_duration") ?? .Null {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        let pair = items[i].clone()
+                        match pair {
+                            .List { items: ps } => {
+                                let value = ps[0].clone().as_f64() ?? 0.0
+                                human.push(jlist([jnum(value), jstr(human_duration(.Some(value)))]))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let actual = std.json.object()
+            actual.push("human_duration", jlist(human))
+            actual.push("window_metric", jlist(windows))
+            actual.push("go_flash_burn_multiple", jlist(go_entries))
+            actual.push("claude_local_pace", jlist(claude_entries))
+            actual.push("is_zai_peak", jbool(is_zai_peak(now, tz)))
+            let actual_v = actual.finish()
+
+            check(id, "human_duration", actual_v.get("human_duration") ?? .Null, helpers.get("human_duration") ?? .Null)
+            check(id, "window_metric", actual_v.get("window_metric") ?? .Null, helpers.get("window_metric") ?? .Null)
+            check(id, "go_flash_burn_multiple", actual_v.get("go_flash_burn_multiple") ?? .Null, helpers.get("go_flash_burn_multiple") ?? .Null)
+            check(id, "claude_local_pace", actual_v.get("claude_local_pace") ?? .Null, helpers.get("claude_local_pace") ?? .Null)
+            check(id, "is_zai_peak", actual_v.get("is_zai_peak") ?? .Null, helpers.get("is_zai_peak") ?? .Null)
+
+            let state = std.json.decode<State>((case.get("state") ?? .Null).encode())?
+            let pool = std.json.Value.parse(std.json.encode(free_pool_summary(state.free_flash, now)))?
+            check(id, "free_pool_summary", pool, helpers.get("free_pool_summary") ?? .Null)
+            let want_track = (helpers.get("free_track_line") ?? .Null).as_str() ?? ""
+            std.test.assert_eq_str("$id: free_track_line", free_track_line(state.free_pool), want_track)
+            let want_pace = (helpers.get("free_table_pace") ?? .Null).as_str() ?? ""
+            std.test.assert_eq_str("$id: free_table_pace", free_table_pace(state.free_pool), want_pace)
+            let want_line = (helpers.get("free_pool_line") ?? .Null).as_str() ?? ""
+            std.test.assert_eq_str("$id: free_pool_line", free_pool_line(state.free_pool), want_line)
+            let first = (helpers.get("window_metric") ?? .Null).at(0) ?? .Null
+            let want_reset = (first.get("reset_display") ?? .Null).as_str() ?? ""
+            std.test.assert_eq_str("$id: reset_display", first_reset, want_reset)
+        }
+    }
+}
+
+test "recorded python values match" {
+    // human_duration has no seconds and reset_display strips only the `in ` prefix.
+    std.test.assert_eq_str("human_duration(None)", human_duration(.None), "\u{2014}")
+    std.test.assert_eq_str("reset_display dash", reset_display(win(r#""resets_in":"\u2014""#)?), "\u{2014}")
+    std.test.assert_eq_str("reset_display plain", reset_display(win(r#""resets_in":"5d""#)?), "5d")
+
+    // parse_ts accepts every shape quota payloads and JSONL rows use.
+    let parsed: [(Option<str>, Option<f64>)] = [
+        (.None, .None),
+        (.Some(""), .None),
+        (.Some("bogus"), .None),
+        (.Some("2027-01-10T00:00:00Z"), .Some(1799539200.0)),
+        (.Some("2026-12-16T20:00:00+00:00"), .Some(1797451200.0)),
+        (.Some("2026-12-15T14:00:00"), .Some(1797343200.0)),
+        (.Some("2026-12-15"), .Some(1797292800.0)),
+        (.Some("2026-12-15T14:00:00.500000-05:00"), .Some(1797361200.5)),
+    ]
+    for (input, expected) in parsed {
+        std.test.assert_eq("parse_ts(${input})", parse_ts(input), expected)
+    }
+
+    // iso_ts is UTC with six fractional digits only when the fraction is set.
+    let iso: [(f64, str)] = [
+        (1799539200.0, "2027-01-10T00:00:00+00:00"),
+        (1799539200.5, "2027-01-10T00:00:00.500000+00:00"),
+        (0.0, "1970-01-01T00:00:00+00:00"),
+        (-5.0, "1969-12-31T23:59:55+00:00"),
+        (1234567890.123456, "2009-02-13T23:31:30.123456+00:00"),
+    ]
+    for (ts, expected) in iso {
+        std.test.assert_eq_str("iso_ts(${ts})", iso_ts(ts), expected)
+    }
+
+    // calendar_month_before returns the previous month at the reset time-of-day.
+    let month_before: [(f64, f64)] = [
+        (1799539200.0, 1796860800.0),
+        (1773000000.0, 1770580800.0),
+        (1767225600.0, 1764547200.0),
+        (1700000000.0, 1697321600.0),
+    ]
+    for (ts, expected) in month_before {
+        assert close(calendar_month_before(ts), expected)
+    }
+
+    let monthly = win(r#""id":"monthly","resets_ts":1799539200.0,"remaining_pct":80.0,"days_left":5.0,"resets_in":"in 5d 3h""#)?
+    assert close(calendar_month_elapsed_days(monthly, 1799107200.0) ?? -1.0, 26.0)
+    assert calendar_month_elapsed_days(monthly, 1799539200.0) is .None
+    assert calendar_month_elapsed_days(monthly, 1799625600.0) is .None
+    assert close(calendar_month_elapsed_days(monthly, 1790000000.0) ?? -1.0, 0.0)
+
+    // classify: expired-window and burn thresholds, with session ids exempt.
+    let classify_cases: [(str, bool, str)] = [
+        (r#""remaining_pct":80.0,"burn_multiple":1.0,"days_left":2.5"#, false, "USE NOW (EXPIRING)"),
+        (r#""remaining_pct":80.0,"burn_multiple":0.8,"days_left":null"#, false, "SURPLUS"),
+        (r#""remaining_pct":100.0,"burn_multiple":1.9,"days_left":2.5"#, false, "USE NOW (EXPIRING)"),
+        (r#""remaining_pct":80.0,"burn_multiple":1.0,"days_left":2.5"#, true, "THROTTLE"),
+        (r#""remaining_pct":80.0,"burn_multiple":1.0,"days_left":4.0"#, false, "ON PACE"),
+        (r#""remaining_pct":80.0,"burn_multiple":1.3,"days_left":null"#, false, "THROTTLE"),
+        (r#""remaining_pct":96.0,"burn_multiple":1.9,"days_left":null"#, false, "ON PACE"),
+    ]
+    for (fields, exhausted, expected) in classify_cases {
+        std.test.assert_eq_str("classify(${fields})", classify(win(fields)?, exhausted), expected)
+    }
+
+    // fmt_sustain: session ids, USD, credits and percent fallbacks.
+    let sustain: [(str, str)] = [
+        (r#""id":"five_hour","unit":"$","sustain_abs_day":3.0"#, "-"),
+        (r#""id":"monthly","unit":"$","sustain_abs_day":3.176"#, "$3.18/day"),
+        (r#""id":"weekly","unit":"cr","sustain_abs_day":833.3"#, "833 cr/day"),
+        (r#""id":"weekly","unit":"cr","sustain_abs_day":12345.0"#, "12,345 cr/day"),
+        (r#""id":"weekly","unit":null,"sustain_abs_day":null,"sustain_pct_day":8.3333"#, "8.3%/day"),
+        (r#""id":"weekly","unit":null,"sustain_abs_day":null"#, "-"),
+    ]
+    for (fields, expected) in sustain {
+        std.test.assert_eq_str("fmt_sustain(${fields})", fmt_sustain(win(fields)?), expected)
+    }
+
+    // is_zai_peak: weekday 01:00-04:59 in Toronto.
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let peaks: [(str, bool)] = [
+            ("2026-12-15T01:00:00-05:00", true),
+            ("2026-12-15T04:59:00-05:00", true),
+            ("2026-12-15T05:00:00-05:00", false),
+            ("2026-12-19T02:00:00-05:00", false),
+            ("2026-12-20T02:00:00-05:00", false),
+        ]
+        for (at, expected) in peaks {
+            let label = at.clone()
+            let ts = parse_ts(.Some(label.clone())) ?? 0.0
+            std.test.assert_eq("is_zai_peak(${label})", is_zai_peak(ts, tz), expected)
+        }
+        let first = parse_ts(.Some("2026-12-15T01:00:00-05:00")) ?? 0.0
+        assert tz.date_time_at(std.time.Timestamp { ns: (first * 1000000000.0).to_i64() }).time.hour == 1u8
+    }
+
+    // fmt_token_count and fmt_tokens_short use Python's %g and floor division.
+    let token_counts: [(Option<i64>, Option<str>)] = [
+        (.None, .None),
+        (.Some(0), .Some("0")),
+        (.Some(999), .Some("999")),
+        (.Some(1000), .Some("1k")),
+        (.Some(1500), .Some("1.5k")),
+        (.Some(8000), .Some("8k")),
+        (.Some(123456), .Some("123.456k")),
+        (.Some(200000), .Some("200k")),
+        (.Some(999999), .Some("999.999k")),
+        (.Some(1000000), .Some("1M")),
+        (.Some(2000000), .Some("2M")),
+        (.Some(1234567), .Some("1234.57k")),
+        (.Some(1000001), .Some("1000k")),
+        (.Some(999999999), .Some("1e+06k")),
+    ]
+    for (value, expected) in token_counts {
+        std.test.assert_eq("fmt_token_count(${value})", fmt_token_count(value), expected)
+    }
+    let short: [(i64, str)] = [
+        (0, "0"),
+        (999, "999"),
+        (1000, "1k"),
+        (1234, "1k"),
+        (999999, "999k"),
+        (1000000, "1.0M"),
+        (1500000, "1.5M"),
+        (12345678, "12.3M"),
+    ]
+    for (value, expected) in short {
+        std.test.assert_eq_str("fmt_tokens_short(${value})", fmt_tokens_short(value), expected)
+    }
+
+    // free_flash_limits_summary and parse_free_flash_limits.
+    std.test.assert_eq("free_flash_limits_summary(None)", free_flash_limits_summary(.None), .None)
+    let empty_limits = parse_free_flash_limits(std.json.Value.parse("{}")?)
+    assert empty_limits.context is .None
+    assert empty_limits.output is .None
+    assert empty_limits.rate_limit is .None
+    std.test.assert_eq_str("promo", empty_limits.promo, "limited-time promo; daily free quota resets when the service retry window ends; no published rate cap")
+    let empty_summary = free_flash_limits_summary(.Some(empty_limits))
+    std.test.assert_eq("empty summary", empty_summary, .Some("no published rate cap"))
+    let catalog = parse_free_flash_limits(std.json.Value.parse(r#"{"limit":{"context":200000,"output":8192}}"#)?)
+    let catalog_summary = free_flash_limits_summary(.Some(catalog))
+    std.test.assert_eq("catalog summary", catalog_summary, .Some("200k ctx / 8.192k out; no published rate cap"))
+    let wide = parse_free_flash_limits(std.json.Value.parse(r#"{"limit":{"context":2000000,"output":0}}"#)?)
+    let wide_summary = free_flash_limits_summary(.Some(wide))
+    std.test.assert_eq("wide summary", wide_summary, .Some("2M ctx / 0 out; no published rate cap"))
+    let malformed = parse_free_flash_limits(std.json.Value.parse(r#"{"limit":{"context":"x","output":null}}"#)?)
+    assert malformed.context is .None
+    assert malformed.output is .None
+
+    // claude_token_cost weights usage by the family's per-million rates.
+    assert close(claude_token_cost("claude-opus-4-5", std.json.Value.parse(r#"{"input_tokens":1000,"cache_read_input_tokens":2000,"cache_creation_input_tokens":3000,"output_tokens":4000}"#)?), 0.37425)
+    assert close(claude_token_cost("haiku", std.json.Value.parse(r#"{"input_tokens":1000000}"#)?), 1.0)
+    assert close(claude_token_cost("", std.json.Value.parse(r#"{"output_tokens":1000000}"#)?), 15.0)
+    assert close(claude_token_cost("Sonnet-X", std.json.Value.parse(r#"{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}"#)?), 0.0)
+
+    // free_pool_summary defaults when the guard produced no quota block.
+    let no_quota = std.json.decode<FreeFlash>(r#"{"enabled":false,"source":"buffer"}"#)?
+    let pool = std.json.Value.parse(std.json.encode(free_pool_summary(no_quota, 1799539200.0)))?
+    check("no-quota", "free_pool_summary", pool, std.json.Value.parse(r#"{"status":"BUFFER","model":"opencode/deepseek-v4.1-flash-free","track":"UNKNOWN","limit_estimate":null,"remaining_tokens":null,"remaining_steps":null,"buffer_tokens_30m":0,"buffer_steps_30m":0,"buffer_reached":false,"until_iso":null,"resets_in":null,"steps_24h":0,"tokens_24h":0,"hits_24h":0,"checked":false,"last_hit_iso":null,"reason":null}"#)?)
+
+    // claude_local_pace returns None on every ineligible branch.
+    let pace_window = win(r#""id":"weekly","remaining_pct":80.0,"days_left":2.5,"sustain_pct_day":3.0,"resets_ts":1799452800.0"#)?
+    let none_events: Vec<Event> = []
+    assert claude_local_pace(pace_window, none_events, 1799539200.0 - 86400.0) is .None
+}
+
+test "spring-forward 2026-03-08 keeps the four-hour reset" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        std.test.assert_eq_str("before spring", local_iso(1772946000.0, tz), "2026-03-08T00:00:00-05:00")
+        std.test.assert_eq_str("last EST second", local_iso(1772953199.0, tz), "2026-03-08T01:59:59-05:00")
+        std.test.assert_eq_str("first EDT second", local_iso(1772953200.0, tz), "2026-03-08T03:00:00-04:00")
+        let window = std.json.Value.parse(r#"{"id":"rolling","percentRemaining":100.0,"resetsAt":"2026-03-08T05:00:00-04:00"}"#)?
+        match window_metric(window, "5h", .Some(20.0), .Some("$"), 1772946000.0, tz) {
+            .Some(metric) => {
+                std.test.assert_eq_str("spring resets_in", metric.resets_in, "in 4h 0m")
+                std.test.assert_eq("spring resets_in_seconds", metric.resets_in_seconds, .Some(14400))
+                let resets_at = metric.resets_at ?? ""
+                std.test.assert_eq_str("spring resets_at", resets_at, "2026-03-08T05:00:00-04:00")
+                std.test.assert_eq_str("spring duration", human_duration(.Some(14400.0)), "4h 0m")
+            }
+            .None => std.test.fail_msg("spring: window_metric gave no metric"),
+        }
+    }
+}
+
+test "fall-back 2026-11-01 keeps the three-hour reset" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        std.test.assert_eq_str("before fall", local_iso(1793505600.0, tz), "2026-11-01T00:00:00-04:00")
+        std.test.assert_eq_str("last EDT second", local_iso(1793512799.0, tz), "2026-11-01T01:59:59-04:00")
+        std.test.assert_eq_str("first EST second", local_iso(1793512800.0, tz), "2026-11-01T01:00:00-05:00")
+        let window = std.json.Value.parse(r#"{"id":"rolling","percentRemaining":50.0,"resetsAt":"2026-11-01T02:00:00-05:00"}"#)?
+        match window_metric(window, "5h", .Some(20.0), .Some("$"), 1793505600.0, tz) {
+            .Some(metric) => {
+                std.test.assert_eq_str("fall resets_in", metric.resets_in, "in 3h 0m")
+                std.test.assert_eq("fall resets_in_seconds", metric.resets_in_seconds, .Some(10800))
+                let resets_at = metric.resets_at ?? ""
+                std.test.assert_eq_str("fall resets_at", resets_at, "2026-11-01T02:00:00-05:00")
+                std.test.assert_eq_str("fall duration", human_duration(.Some(10800.0)), "3h 0m")
+            }
+            .None => std.test.fail_msg("fall: window_metric gave no metric"),
+        }
+    }
+}

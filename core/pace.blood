@@ -1,52 +1,717 @@
 /// Pacing arithmetic: windows, burn multiples and their wording.
+///
+/// Mirrors `dot_local/bin/executable_ai-pace` through `src/pace.rs`: Python's
+/// `round`, `//`, `%` and `%g` semantics come from `pynum` and the helpers here.
 namespace burncore
 
-pub fn parse_ts(value: Option<str>) -> Option<f64> { unported() }
+/// Python's em dash, used for "no reset" and "no data" cells.
+priv const DASH: str = "\u{2014}"
 
-pub fn iso_ts(ts: f64) -> str { unported() }
+/// Promo note attached to every parsed free-Flash limit row.
+priv const FREE_FLASH_PROMO: str = "limited-time promo; daily free quota resets when the service retry window ends; no published rate cap"
+
+/// Python `SESSION_IDS`: windows whose sustained pace is measured in hours.
+priv fn is_session_id(id: str) -> bool {
+    id == "five_hour" || id == "rolling" || id == "gemini_5h" || id == "claude_gpt_5h" || id == "gemini_argon_5h"
+}
+
+/// Python `WINDOW_DAYS`: the fallback window length when a quota window carries no `windowSeconds`.
+priv fn window_days(id: str) -> Option<f64> {
+    if id == "seven_day" || id == "weekly" || id == "gemini_weekly" || id == "claude_gpt_weekly" || id == "gemini_argon_weekly" {
+        .Some(7.0)
+    } else if id == "monthly" || id == "window:720h" {
+        .Some(30.0)
+    } else {
+        .None
+    }
+}
+
+/// Python `round(value, digits)` by way of decimal formatting.
+priv fn round_to(value: f64, digits: u64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(value, digits)) ?? value
+}
+
+/// `datetime.fromtimestamp(ts, timezone.utc)`, rounded to microseconds like Python does.
+priv fn stamp_of(ts: f64) -> std.time.Timestamp {
+    let micros = (ts * 1_000_000.0).round().to_i64()
+    std.time.Timestamp { ns: micros * 1_000i64 }
+}
+
+/// `datetime.timestamp()` of a timestamp, microseconds included.
+priv fn seconds_of(stamp: std.time.Timestamp) -> f64 {
+    stamp.ns.to_f64() / 1_000_000_000.0
+}
+
+/// Python `isoformat()`: seconds, optional six-digit microseconds, `±HH:MM`.
+priv fn format_iso(dt: std.time.DateTime, offset_secs: i64) -> str {
+    let text: str = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+    let micros: u32 = dt.time.nano / 1000u32
+    if micros != 0u32 {
+        text.push(".")
+        text.push_u64_pad_start(micros.to_u64(), 6u64, std.text.Char(48u32))
+    }
+    let sign: str = if offset_secs < 0i64 { "-" } else { "+" }
+    let absolute: i64 = if offset_secs < 0i64 { 0i64 - offset_secs } else { offset_secs }
+    let hours: i64 = absolute / 3600i64
+    let minutes: i64 = (absolute % 3600i64) / 60i64
+    text.push(sign)
+    text.push_u64_pad_start(hours.to_u64(), 2u64, std.text.Char(48u32))
+    text.push(":")
+    text.push_u64_pad_start(minutes.to_u64(), 2u64, std.text.Char(48u32))
+    text
+}
+
+/// `str.replace("Z", "+00:00")` then `datetime.fromisoformat`, as `parse_ts` does.
+pub fn parse_ts(value: Option<str>) -> Option<f64> {
+    let text: str = match value {
+        .Some(s) => s.clone(),
+        .None => return .None,
+    }
+    if text.len == 0u64 { return .None }
+    let rfc: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match rfc {
+        .Some(stamp) => .Some(seconds_of(stamp)),
+        .None => naive_seconds(text),
+    }
+}
+
+/// A naive `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS` or `YYYY-MM-DDTHH:MM:SS.f` value, as UTC.
+priv fn naive_seconds(text: str) -> Option<f64> {
+    let bytes: [u8] = text
+    if bytes.len == 10u64 {
+        let date = try { std.time.parse_date(text[0u64..10u64].clone())? } catch { std.Malformed { .. } => return .None }
+        return .Some((std.time.days_from_civil(date) * 86400i64).to_f64())
+    }
+    if bytes.len < 19u64 { return .None }
+    if bytes[10] != 'T' || bytes[13] != ':' || bytes[16] != ':' { return .None }
+    let date = try { std.time.parse_date(text[0u64..10u64].clone())? } catch { std.Malformed { .. } => return .None }
+    let hour = try { std.num.parse_i64(text[11u64..13u64].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let minute = try { std.num.parse_i64(text[14u64..16u64].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let second = try { std.num.parse_i64(text[17u64..19u64].clone())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if hour > 23i64 || minute > 59i64 || second > 59i64 { return .None }
+    let nano: i64 = nano_of(bytes)
+    if bytes.len > 19u64 && bytes[19] != '.' { return .None }
+    let days = std.time.days_from_civil(date)
+    let whole = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    .Some(whole.to_f64() + nano.to_f64() / 1_000_000_000.0)
+}
+
+/// The fractional nanoseconds after `YYYY-MM-DDTHH:MM:SS.` (capped at nine digits).
+priv fn nano_of(bytes: [u8]) -> i64 {
+    if bytes.len <= 20u64 || bytes[19] != '.' { return 0i64 }
+    let digits: u64 = std.num.min(bytes.len - 20u64, 9u64)
+    let value: i64 = 0i64
+    for i in 0u64..digits {
+        let digit: i64 = bytes[20u64 + i].to_i64() - 48i64
+        value = value * 10i64 + digit
+    }
+    let pad: u64 = 9u64 - digits
+    for _ in 0u64..pad { value = value * 10i64 }
+    value
+}
+
+/// `datetime.fromtimestamp(ts, timezone.utc).isoformat()`.
+pub fn iso_ts(ts: f64) -> str {
+    format_iso(std.time.utc(stamp_of(ts)), 0i64)
+}
 
 /// `datetime.fromtimestamp(ts, TORONTO).isoformat()`.
-pub fn local_iso(ts: f64, tz: time.TimeZone) -> str { unported() }
+pub fn local_iso(ts: f64, tz: time.TimeZone) -> str {
+    let stamp = stamp_of(ts)
+    let at: i64 = floor_div(stamp.ns, 1_000_000_000i64)
+    let offset: i64 = tz.offset_at(at).offset_secs.to_i64()
+    format_iso(tz.date_time_at(stamp), offset)
+}
 
-pub fn human_duration(seconds: Option<f64>) -> str { unported() }
+/// Python `human_duration`: `0m`, `1h 0m`, `1d 0h`; `None` is an em dash.
+pub fn human_duration(seconds: Option<f64>) -> str {
+    let value = match seconds {
+        .Some(v) => v
+        .None => return DASH
+    }
+    let total: i64 = if value < 0.0 { 0i64 } else { value.to_i64() }
+    let days: i64 = total / 86400i64
+    let hours: i64 = (total % 86400i64) / 3600i64
+    let minutes: i64 = (total % 3600i64) / 60i64
+    if days != 0i64 {
+        "${days}d ${hours}h"
+    } else if hours != 0i64 {
+        "${hours}h ${minutes}m"
+    } else {
+        "${minutes}m"
+    }
+}
 
-pub fn reset_display(metric: LaneWindow) -> str { unported() }
+/// Python `reset_display`: strips the leading `in ` from a reset countdown.
+pub fn reset_display(metric: LaneWindow) -> str {
+    let text = metric.resets_in.clone()
+    if text == DASH || !text.starts_with("in ") { return text }
+    text[3u64..text.len].clone()
+}
 
-pub fn window_metric(win: std.json.Value, label: str, pool: Option<f64>, unit: Option<str>, now: f64, tz: time.TimeZone) -> Option<LaneWindow> { unported() }
+/// One JSON field, or `.None` when absent.
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
 
-pub fn calendar_month_before(ts: f64) -> f64 { unported() }
+priv fn num_at(v: std.json.Value, key: str) -> Option<f64> {
+    match field(v, key) { .Some(x) => x.as_f64(), .None => .None }
+}
 
-pub fn calendar_month_elapsed_days(metric: LaneWindow, now: f64) -> Option<f64> { unported() }
+priv fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) { .Some(x) => x.as_str(), .None => .None }
+}
 
-pub fn early_burn_multiple(win: std.json.Value, metric: LaneWindow, now: f64) -> Option<f64> { unported() }
+priv fn int_at(v: std.json.Value, key: str) -> Option<i64> {
+    match field(v, key) { .Some(x) => x.as_i64(), .None => .None }
+}
 
-pub fn go_flash_burn_multiple(metric: LaneWindow, events: [Event], now: f64) -> Option<f64> { unported() }
+/// The `pace.burnMultiple` a quota window publishes, if any.
+priv fn pace_burn_multiple(win: std.json.Value) -> Option<f64> {
+    let pace = field(win, "pace")
+    match pace {
+        .Some(value) => match value {
+            .Object { keys, .. } => if keys.len() == 0u64 { .None } else { num_at(value, "burnMultiple") }
+            _ => .None
+        },
+        .None => .None
+    }
+}
 
-pub fn claude_token_cost(model: str, usage: std.json.Value) -> f64 { unported() }
+/// Python `window_metric`: one quota window as a lane metric.
+pub fn window_metric(win: std.json.Value, label: str, pool: Option<f64>, unit: Option<str>, now: f64, tz: time.TimeZone) -> Option<LaneWindow> {
+    let remaining = num_at(win, "percentRemaining")
+    if remaining is .None { return .None }
+    let remaining_pct = remaining ?? 0.0
+    let resets_ts: Option<f64> = match str_at(win, "resetsAt") {
+        .Some(text) => match parse_ts(.Some(text)) {
+            .Some(ts) => if ts != 0.0 { .Some(ts) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let days_left: Option<f64> = match resets_ts {
+        .Some(ts) => .Some(std.num.max((ts - now) / 86400.0, 0.05))
+        .None => .None
+    }
+    let sustain: Option<f64> = match days_left {
+        .Some(days) => .Some(remaining_pct / days)
+        .None => .None
+    }
+    let sustain_abs: Option<f64> = match (pool, sustain) {
+        (.Some(amount), .Some(percent)) => .Some(amount * percent / 100.0)
+        _ => .None
+    }
+    let resets_in: str = DASH
+    let resets_in_seconds: Option<i64> = .None
+    let resets_at: Option<str> = .None
+    match resets_ts {
+        .Some(ts) => {
+            resets_in = "in ${human_duration(.Some(ts - now))}"
+            resets_in_seconds = .Some(std.num.max(ts - now, 0.0).to_i64())
+            resets_at = .Some(local_iso(ts, tz))
+        }
+        .None => {}
+    }
+    .Some(LaneWindow {
+        id: str_at(win, "id") ?? ""
+        label: label.clone()
+        remaining_pct: remaining_pct
+        resets_in: resets_in
+        resets_in_seconds: resets_in_seconds
+        resets_at: resets_at
+        days_left: days_left
+        sustain_pct_day: sustain
+        sustain_abs_day: sustain_abs
+        unit: unit.clone()
+        burn_multiple: pace_burn_multiple(win)
+        pool: pool
+        resets_ts: resets_ts
+        status: ""
+        local_spend_usd: .None
+        manual_check: .None
+        pace_source: .None
+        spent: .None
+        projected_remaining_pct: .None
+    })
+}
+
+/// Python `_calendar_month_before`: the same day and time one month earlier.
+pub fn calendar_month_before(ts: f64) -> f64 {
+    let dt = std.time.utc(stamp_of(ts))
+    let first = try {
+        std.time.date(dt.date.year, dt.date.month, std.time.Day(1u8))?
+    } catch { std.Malformed { .. } => dt.date }
+    let previous = std.time.add_days(first, -1i64)
+    let day: u8 = if dt.date.day < previous.day { dt.date.day } else { previous.day }
+    let target = try {
+        std.time.date(previous.year, previous.month, std.time.Day(day))?
+    } catch { std.Malformed { .. } => previous }
+    let days = std.time.days_from_civil(target)
+    let whole = days * 86400i64 + dt.time.hour.to_i64() * 3600i64 + dt.time.minute.to_i64() * 60i64 + dt.time.second.to_i64()
+    whole.to_f64() + dt.time.nano.to_f64() / 1_000_000_000.0
+}
+
+/// Python `calendar_month_elapsed_days`: elapsed days of the monthly cycle.
+pub fn calendar_month_elapsed_days(metric: LaneWindow, now: f64) -> Option<f64> {
+    let reset_ts = match metric.resets_ts {
+        .Some(ts) => if ts != 0.0 { ts } else { return .None }
+        .None => return .None
+    }
+    if reset_ts <= now { return .None }
+    let start = calendar_month_before(reset_ts)
+    let duration = std.num.max(reset_ts - start, 0.0)
+    if duration <= 0.0 { return .None }
+    let elapsed = std.num.max(std.num.min(now - start, duration), 0.0)
+    .Some(elapsed / 86400.0)
+}
+
+/// Python `early_burn_multiple`: dampen an early projection with an elapsed-time floor.
+pub fn early_burn_multiple(win: std.json.Value, metric: LaneWindow, now: f64) -> Option<f64> {
+    let window_seconds: f64 = match num_at(win, "windowSeconds") {
+        .Some(seconds) => if seconds != 0.0 { seconds } else {
+            match window_days(metric.id) { .Some(days) => days * 86400.0, .None => return metric.burn_multiple }
+        }
+        .None => match window_days(metric.id) { .Some(days) => days * 86400.0, .None => return metric.burn_multiple }
+    }
+    if window_seconds <= 0.0 { return metric.burn_multiple }
+    let resets_ts: f64 = match metric.resets_ts {
+        .Some(ts) => if ts != 0.0 { ts } else { return metric.burn_multiple }
+        .None => return metric.burn_multiple
+    }
+    let elapsed = std.num.max(window_seconds - (resets_ts - now), 0.0)
+    let basis = std.num.max(elapsed, std.num.min(86400.0, window_seconds * 0.25))
+    let used = std.num.max(100.0 - metric.remaining_pct, 0.0)
+    if used <= 0.0 { return .Some(0.0) }
+    .Some(round_to((used / basis) / (100.0 / window_seconds), 4u64))
+}
+
+/// Python `go_flash_burn_multiple`: burn multiple of the 1214-only events against the Go pool.
+pub fn go_flash_burn_multiple(metric: LaneWindow, events: [Event], now: f64) -> Option<f64> {
+    let pool: f64 = match metric.pool {
+        .Some(amount) => if amount != 0.0 { amount } else { return .None }
+        .None => return .None
+    }
+    if metric.id == "rolling" {
+        return .Some(spent_between(events, now - 5.0 * 3600.0, now) / pool)
+    }
+    let reset_ts: f64 = match metric.resets_ts {
+        .Some(ts) => if ts != 0.0 && ts > now { ts } else { return .None }
+        .None => return .None
+    }
+    let start: f64 = 0.0
+    let duration: f64 = 0.0
+    if metric.id == "weekly" {
+        start = reset_ts - 7.0 * 86400.0
+        duration = 7.0 * 86400.0
+    } else if metric.id == "monthly" {
+        start = calendar_month_before(reset_ts)
+        duration = reset_ts - start
+    } else {
+        return .None
+    }
+    if duration <= 0.0 { return .None }
+    let elapsed = std.num.max(std.num.min(now - start, duration), 0.0)
+    let basis = std.num.max(elapsed, std.num.min(86400.0, duration))
+    let spent = spent_between(events, start, now)
+    if basis <= 0.0 {
+        return if spent == 0.0 { .Some(0.0) } else { .None }
+    }
+    .Some(spent / (pool * (basis / duration)))
+}
+
+/// Sum of event costs whose timestamp is in `[start, end]`.
+priv fn spent_between(events: [Event], start: f64, end: f64) -> f64 {
+    let total: f64 = 0.0
+    for event in events {
+        if start <= event.ts && event.ts <= end { total = total + event.cost }
+    }
+    total
+}
+
+/// One usage field of a Claude transcript message, defaulting to zero.
+priv fn usage_tokens(usage: std.json.Value, key: str) -> f64 {
+    num_at(usage, key) ?? 0.0
+}
+
+/// Python `_claude_token_cost`: a message's USD cost at its model family's rates.
+pub fn claude_token_cost(model: str, usage: std.json.Value) -> f64 {
+    let name = std.text.lower(model)
+    let family: str = if name.contains("opus") { "opus" } else if name.contains("haiku") { "haiku" } else { "sonnet" }
+    let rates: [f64; 4] = if family == "opus" {
+        [15.0, 1.5, 18.75, 75.0]
+    } else if family == "haiku" {
+        [1.0, 0.1, 1.25, 5.0]
+    } else {
+        [3.0, 0.3, 3.75, 15.0]
+    }
+    (usage_tokens(usage, "input_tokens") * rates[0]
+        + usage_tokens(usage, "cache_read_input_tokens") * rates[1]
+        + usage_tokens(usage, "cache_creation_input_tokens") * rates[2]
+        + usage_tokens(usage, "output_tokens") * rates[3]) / 1_000_000.0
+}
 
 @derive(std.Json, Copy)
 pub struct ClaudeLocalPace { burn_multiple: f64, projected_remaining_pct: f64 }
 
-pub fn claude_local_pace(metric: LaneWindow, events: [Event], now: f64) -> Option<ClaudeLocalPace> { unported() }
+/// Python `claude_local_pace`: project local Claude spend against the reset.
+pub fn claude_local_pace(metric: LaneWindow, events: [Event], now: f64) -> Option<ClaudeLocalPace> {
+    let reset_ts: f64 = match metric.resets_ts {
+        .Some(ts) => if ts != 0.0 && ts > now { ts } else { return .None }
+        .None => return .None
+    }
+    let sustain: f64 = match metric.sustain_pct_day {
+        .Some(percent) => if percent != 0.0 { percent } else { return .None }
+        .None => return .None
+    }
+    let duration: f64 = if metric.id == "five_hour" {
+        5.0 * 3600.0
+    } else if metric.id == "seven_day" {
+        7.0 * 86400.0
+    } else {
+        return .None
+    }
+    let start = reset_ts - duration
+    let elapsed = std.num.max(std.num.min(now - start, duration), 0.0)
+    let remaining = metric.remaining_pct
+    let used = 100.0 - remaining
+    if elapsed <= 0.0 || used <= 0.0 { return .None }
+    let spent = spent_between(events, start, now)
+    if spent <= 0.0 { return .None }
+    let recent_days = std.num.min(1.0, elapsed / 86400.0)
+    let recent_start = now - recent_days * 86400.0
+    let recent_window_start = std.num.max(recent_start, start)
+    let recent = spent_between(events, recent_window_start, now)
+    let rate_pct_day = (recent / spent) * used / recent_days
+    let days_left = metric.days_left ?? 0.0
+    .Some(ClaudeLocalPace {
+        burn_multiple: rate_pct_day / sustain
+        projected_remaining_pct: remaining - rate_pct_day * days_left
+    })
+}
 
-pub fn classify(metric: LaneWindow, exhausted: bool) -> str { unported() }
+/// Python `classify`: the status label a lane metric shows.
+pub fn classify(metric: LaneWindow, exhausted: bool) -> str {
+    if exhausted { return "THROTTLE" }
+    let remaining = metric.remaining_pct
+    let days_left = metric.days_left ?? 0.0
+    if !is_session_id(metric.id) && days_left > 1.0 && days_left <= 3.0 && remaining >= 30.0 {
+        return "USE NOW (EXPIRING)"
+    }
+    let burn = metric.burn_multiple
+    if burn is .None { return "ON PACE" }
+    if remaining >= 95.0 { return "ON PACE" }
+    let value = burn ?? 0.0
+    if value > 1.25 { return "THROTTLE" }
+    if value < 0.85 { return "SURPLUS" }
+    "ON PACE"
+}
 
-pub fn is_zai_peak(now: f64, tz: time.TimeZone) -> bool { unported() }
+/// Python `is_zai_peak`: weekday 01:00–04:59 in Toronto.
+pub fn is_zai_peak(now: f64, tz: time.TimeZone) -> bool {
+    let dt = tz.date_time_at(stamp_of(now))
+    let weekday = std.time.weekday(dt.date)
+    let weekday_ok: bool = match weekday {
+        .Mon | .Tue | .Wed | .Thu | .Fri => true
+        .Sat | .Sun => false
+    }
+    weekday_ok && dt.time.hour >= 1u8 && dt.time.hour <= 4u8
+}
 
-pub fn fmt_sustain(metric: LaneWindow) -> str { unported() }
+/// Python `fmt_sustain`: the daily allowance text of a metric.
+pub fn fmt_sustain(metric: LaneWindow) -> str {
+    if is_session_id(metric.id) { return "-" }
+    let absolute = metric.sustain_abs_day
+    if absolute is .Some(amount) {
+        if metric.unit is .Some(symbol) && symbol == "$" {
+            let money: str = "$"
+            money.push(std.text.fmt_f64_fixed_ties_even(amount, 2u64))
+            money.push("/day")
+            return money
+        }
+        return "${group_thousands(amount)} cr/day"
+    }
+    let percent = metric.sustain_pct_day
+    if percent is .Some(value) {
+        return "${std.text.fmt_f64_fixed_ties_even(value, 1u64)}%/day"
+    }
+    "-"
+}
 
-pub fn parse_free_flash_limits(row: std.json.Value) -> FlashLimits { unported() }
+/// Python `"{:,.0f}"`: round to an integer and group thousands with commas.
+priv fn group_thousands(value: f64) -> str {
+    let formatted = std.text.fmt_f64_fixed_ties_even(value, 0u64)
+    let negative = formatted.starts_with("-")
+    let digits: str = if negative { formatted[1u64..formatted.len].clone() } else { formatted.clone() }
+    let out: str = if negative { "-" } else { "" }
+    for i in 0u64..digits.len {
+        if i > 0u64 && (digits.len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64].clone())
+    }
+    out
+}
 
-pub fn fmt_token_count(value: Option<i64>) -> Option<str> { unported() }
+/// Python `parse_free_flash_limits`: the published limits of a catalog row.
+pub fn parse_free_flash_limits(row: std.json.Value) -> FlashLimits {
+    let limit = field(row, "limit")
+    let value: std.json.Value = limit ?? .Null
+    let is_object = value.is_object()
+    let context: Option<i64> = if is_object { int_at(value, "context") } else { .None }
+    let output: Option<i64> = if is_object { int_at(value, "output") } else { .None }
+    FlashLimits {
+        context: context
+        output: output
+        rate_limit: .None
+        promo: FREE_FLASH_PROMO
+    }
+}
 
-pub fn free_flash_limits_summary(limits: Option<FlashLimits>) -> Option<str> { unported() }
+/// Python `%g` at six significant digits: fixed for exponents `-4..=5`, `1.23457e+06` otherwise.
+priv fn py_g(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let negative = value.to_bits() >> 63u64 != 0u64
+    let magnitude = std.f64.abs(value)
+    let scientific = std.text.fmt_f64_sci(magnitude, 18u64)
+    let parts = std.text.split(scientific, "e")
+    let mantissa = parts[0].clone()
+    let exponent_text: str = parts[1].clone()
+    let exponent: i64 = if exponent_text.starts_with("+") {
+        std.num.parse_i64(exponent_text[1u64..exponent_text.len].clone()) ?? 0i64
+    } else {
+        std.num.parse_i64(exponent_text) ?? 0i64
+    }
+    let pieces = std.text.split(mantissa, ".")
+    let digits: str = "${pieces[0]}${pieces[1]}"
+    let kept: Vec<u8> = []
+    for i in 0u64..6u64 { kept.push(digits.byte(i) - 48u8) }
+    let marker: u8 = digits.byte(6u64)
+    let round_up: bool = marker > '5'
+        || (marker == '5' && (nonzero_after_seven(digits) || (kept[5] % 2u8) == 1u8))
+    let gexp: i64 = exponent
+    if round_up {
+        let i: u64 = 6u64
+        let carry: bool = true
+        while i > 0u64 && carry {
+            let at: u64 = i - 1u64
+            if kept[at] == 9u8 {
+                kept[at] = 0u8
+                i = at
+            } else {
+                kept[at] = kept[at] + 1u8
+                carry = false
+            }
+        }
+        if carry {
+            kept.clear()
+            kept.push(1u8)
+            gexp = exponent + 1i64
+        }
+    }
+    let count: u64 = kept.len()
+    let number: str = ""
+    for i in 0u64..count { number.push_u64(kept[i].to_u64()) }
+    let text: str = if negative { "-" } else { "" }
+    if gexp >= -4i64 && gexp <= 5i64 {
+        if gexp >= 0i64 {
+            let whole = gexp.to_u64() + 1u64
+            let whole_text = number[0u64..whole].clone()
+            let fraction = number[whole..count].clone()
+            let trimmed = trim_zeros(fraction)
+            text.push(whole_text)
+            if trimmed.len > 0u64 {
+                text.push(".")
+                text.push(trimmed)
+            }
+        } else {
+            let lead: u64 = (0i64 - gexp - 1i64).to_u64()
+            let fraction = trim_zeros(number)
+            text.push("0.")
+            for _ in 0u64..lead { text.push("0") }
+            text.push(fraction)
+        }
+    } else {
+        let head = number[0u64..1u64].clone()
+        let fraction = trim_zeros(number[1u64..count].clone())
+        text.push(head)
+        if fraction.len > 0u64 {
+            text.push(".")
+            text.push(fraction)
+        }
+        text.push("e")
+        if gexp < 0i64 {
+            text.push("-")
+            text.push_u64_pad_start((0i64 - gexp).to_u64(), 2u64, std.text.Char(48u32))
+        } else {
+            text.push("+")
+            text.push_u64_pad_start(gexp.to_u64(), 2u64, std.text.Char(48u32))
+        }
+    }
+    text
+}
 
-pub fn fmt_tokens_short(value: i64) -> str { unported() }
+/// True when any digit after the seventh is nonzero.
+priv fn nonzero_after_seven(digits: str) -> bool {
+    for i in 7u64..digits.len {
+        if digits.byte(i) != '0' { return true }
+    }
+    false
+}
 
-pub fn free_pool_summary(free_flash: FreeFlash, now: f64) -> FreePool { unported() }
+/// Drops trailing fractional zeros.
+priv fn trim_zeros(value: str) -> str {
+    let end: u64 = value.len
+    while end > 0u64 && value.byte(end - 1u64) == '0' { end = end - 1u64 }
+    value[0u64..end].clone()
+}
 
-pub fn free_track_line(pool: FreePool) -> str { unported() }
+/// Python `_fmt_token_count`: `1M`, `1.5k`, `999999`, `None` for no value.
+pub fn fmt_token_count(value: Option<i64>) -> Option<str> {
+    let count = match value { .Some(v) => v, .None => return .None }
+    if count >= 1_000_000i64 && count % 1_000_000i64 == 0i64 {
+        return .Some("${py_g(count.to_f64() / 1_000_000.0)}M")
+    }
+    if count >= 1_000i64 {
+        return .Some("${py_g(count.to_f64() / 1_000.0)}k")
+    }
+    .Some("${count}")
+}
 
-pub fn free_table_pace(pool: FreePool) -> str { unported() }
+/// Python `free_flash_limits_summary`: `200k ctx / 8.192k out; ...`.
+pub fn free_flash_limits_summary(limits: Option<FlashLimits>) -> Option<str> {
+    let l = match limits { .Some(v) => v, .None => return .None }
+    let parts: Vec<str> = []
+    match fmt_token_count(l.context) {
+        .Some(context) => parts.push("${context} ctx")
+        .None => {}
+    }
+    match fmt_token_count(l.output) {
+        .Some(output) => parts.push("${output} out")
+        .None => {}
+    }
+    if parts.len() == 0u64 { return .Some("no published rate cap") }
+    .Some("${std.text.join(parts, " / ")}; no published rate cap")
+}
 
-pub fn free_pool_line(pool: FreePool) -> str { unported() }
+/// Python `_fmt_tokens_short`: `1.0M`, `999k`, `123`.
+pub fn fmt_tokens_short(value: i64) -> str {
+    if value >= 1_000_000i64 {
+        return "${std.text.fmt_f64_fixed_ties_even(value.to_f64() / 1_000_000.0, 1u64)}M"
+    }
+    if value >= 1_000i64 { return "${value / 1_000i64}k" }
+    "${value}"
+}
+
+/// Python `free_pool_summary`: the free Flash pool state for the dashboard.
+pub fn free_pool_summary(free_flash: FreeFlash, now: f64) -> FreePool {
+    let exhausted: bool = match free_flash.quota { .Some(q) => q.exhausted, .None => false }
+    let buffer_reached: bool = match free_flash.quota { .Some(q) => q.buffer_reached, .None => false }
+    let status: str = if exhausted {
+        "EXHAUSTED"
+    } else if free_flash.enabled {
+        "FREE"
+    } else if buffer_reached || free_flash.source == "buffer" {
+        "BUFFER"
+    } else {
+        "DISABLED"
+    }
+    let track: str = match free_flash.quota { .Some(q) => q.track.clone(), .None => "UNKNOWN" }
+    let limit_estimate: Option<LimitEstimate> = match free_flash.quota { .Some(q) => q.limit_estimate, .None => .None }
+    let remaining_tokens: Option<i64> = match free_flash.quota { .Some(q) => q.remaining_tokens, .None => .None }
+    let remaining_steps: Option<i64> = match free_flash.quota { .Some(q) => q.remaining_steps, .None => .None }
+    let buffer_tokens_30m: i64 = match free_flash.quota { .Some(q) => q.buffer_tokens_30m, .None => 0i64 }
+    let buffer_steps_30m: i64 = match free_flash.quota { .Some(q) => q.buffer_steps_30m, .None => 0i64 }
+    let until: Option<f64> = match free_flash.quota { .Some(q) => q.until, .None => .None }
+    let until_iso: Option<str> = match free_flash.quota { .Some(q) => q.until_iso.clone(), .None => .None }
+    let until_zero: bool = match until { .Some(v) => v == 0.0, .None => true }
+    if until_zero && buffer_reached {
+        until = match free_flash.quota { .Some(q) => q.buffer_until, .None => .None }
+        until_iso = match free_flash.quota { .Some(q) => q.buffer_until_iso.clone(), .None => .None }
+    }
+    let resets_in: Option<str> = match until {
+        .Some(value) => if value != 0.0 { .Some(human_duration(.Some(value - now))) } else { .None }
+        .None => .None
+    }
+    let steps_24h: i64 = match free_flash.quota { .Some(q) => q.steps_24h, .None => 0i64 }
+    let tokens_24h: i64 = match free_flash.quota { .Some(q) => q.tokens_24h, .None => 0i64 }
+    let hits_24h: i64 = match free_flash.quota { .Some(q) => q.hits_24h, .None => 0i64 }
+    let checked: bool = match free_flash.quota { .Some(q) => q.checked, .None => false }
+    let last_hit_iso: Option<str> = match free_flash.quota { .Some(q) => q.last_hit_iso.clone(), .None => .None }
+    FreePool {
+        status: status
+        model: FREE_FLASH
+        track: track
+        limit_estimate: limit_estimate
+        remaining_tokens: remaining_tokens
+        remaining_steps: remaining_steps
+        buffer_tokens_30m: buffer_tokens_30m
+        buffer_steps_30m: buffer_steps_30m
+        buffer_reached: buffer_reached
+        until_iso: until_iso
+        resets_in: resets_in
+        steps_24h: steps_24h
+        tokens_24h: tokens_24h
+        hits_24h: hits_24h
+        checked: checked
+        last_hit_iso: last_hit_iso
+        reason: free_flash.reason.clone()
+    }
+}
+
+/// Python `TRACK_LABELS`, with the raw track id as its own fallback label.
+priv fn track_label(track: str) -> str {
+    if track == "ON_TRACK" { return "on track" }
+    if track == "BUFFER" { return "buffer reached" }
+    if track == "UNKNOWN" { return "unknown (no limit history yet)" }
+    track.clone()
+}
+
+/// Python `free_track_line`: the 24h track label plus its estimate detail.
+pub fn free_track_line(pool: FreePool) -> str {
+    let text = track_label(pool.track)
+    if pool.track == "ON_TRACK" || pool.track == "BUFFER" {
+        match pool.limit_estimate {
+            .Some(estimate) => {
+                text = "${text} (${fmt_tokens_short(pool.tokens_24h)} / ${fmt_tokens_short(estimate.tokens_24h)} tok 24h used; 30m buffer ${fmt_tokens_short(pool.buffer_tokens_30m)} tok / ${pool.buffer_steps_30m} steps)"
+            }
+            .None => {}
+        }
+    }
+    text
+}
+
+/// Python `free_table_pace`: used/limit tokens, `used tok/24h`, or an em dash.
+pub fn free_table_pace(pool: FreePool) -> str {
+    let used = fmt_tokens_short(pool.tokens_24h)
+    match pool.limit_estimate {
+        .Some(estimate) => return "${used}/${fmt_tokens_short(estimate.tokens_24h)}"
+        .None => {}
+    }
+    if pool.tokens_24h == 0i64 && !pool.checked { return DASH }
+    "${used} tok/24h"
+}
+
+/// Python `free_pool_line`: one dashboard line for the free Flash pool.
+pub fn free_pool_line(pool: FreePool) -> str {
+    let head: str = if pool.status == "FREE" {
+        "open"
+    } else if pool.status == "EXHAUSTED" {
+        let reset: str = match pool.resets_in {
+            .Some(text) => if text.len > 0u64 { text.clone() } else { "?" }
+            .None => "?"
+        }
+        "empty, resets in ${reset}"
+    } else if pool.status == "BUFFER" {
+        "buffer reached, using paid Go"
+    } else {
+        "disabled"
+    }
+    let line: str = "${head} (${fmt_tokens_short(pool.tokens_24h)} tok/24h, ${pool.hits_24h} limit hits/24h)"
+    if pool.track.len > 0u64 {
+        line = "${line}; 24h track: ${track_label(pool.track)}"
+    }
+    line
+}
