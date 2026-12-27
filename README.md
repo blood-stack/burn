@@ -51,7 +51,7 @@ output, method and the port rules it produced: [`docs/sqlite-gate.md`](docs/sqli
 There is no `burn` binary yet; the plan's stage 5 builds it. What runs now:
 
 ```sh
-git clone https://github.com/Kevin-Mok/burn
+git clone https://github.com/Blood-Labs/burn
 cd burn
 scripts/vendor                             # fetch the pinned Blood packages into pkg/
 blood check core app golden                # type-check the workspace
