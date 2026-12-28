@@ -1,6 +1,33 @@
-/// Entry tests.
 namespace burn
 
-test "the stub exits zero" {
-    assert true
+test "at relabels wall time for Toronto" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        assert at_seconds("2026-12-15T14:00:00Z", tz) == burncore.parse_ts(.Some("2026-12-15T19:00:00Z"))
+        assert at_seconds("2026-03-08T02:30:00", tz) is .None
+        assert at_seconds("invalid", tz) is .None
+    }
+}
+
+test "unknown roles return an actionable error" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = std.json.decode<burncore.State>((cases[0].get("state") ?? .Null).encode())?
+        assert (try output(parse(["--model","bogus"])?, state, .Null, false, 120)) is .Err(_)
+    }
+}
+
+test "default output does not watch pipes or frozen time" {
+    assert !auto_watch(Args {}, false)
+    assert !auto_watch(Args { at: .Some("2026-01-01T00:00:00") }, true)
+    assert !auto_watch(Args { once: true }, true)
+    assert auto_watch(Args {}, true)
+}
+
+test "live footer shows Toronto reading time down to the second" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let now = burncore.parse_ts(.Some("2026-12-15T19:04:31Z")) ?? 0.0
+        assert reading_time(now, tz) == "  Updated 14:04:31"
+    }
 }

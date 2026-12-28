@@ -1,0 +1,34 @@
+/// Sizing follows shutil.get_terminal_size, including individual overrides.
+namespace burn
+
+test "non_tty_fallback_matches_python" {
+    assert terminal_size_from(.None, .None, .None) == (120u64, 24u64)
+    assert terminal_size_from(.Some((0, 0)), .None, .None) == (120u64, 24u64)
+}
+
+test "env_columns_and_lines_match_python" {
+    assert terminal_size_from(.None, .Some("80"), .Some("30")) == (80u64, 30u64)
+    assert terminal_size_from(.None, .Some(" +80 "), .None) == (80u64, 24u64)
+    assert terminal_size_from(.None, .Some("90"), .None) == (90u64, 24u64)
+    assert terminal_size_from(.None, .None, .Some("31")) == (120u64, 31u64)
+    assert terminal_size_from(.None, .Some("90000"), .None) == (65535u64, 24u64)
+    let bad: Vec<str> = ["abc", "0", "-5", "++3", "", "123_", "9223372036854775808"]
+    for col in bad {
+        assert terminal_size_from(.None, .Some(col.clone()), .None) == (120u64, 24u64)
+    }
+}
+
+test "tty_size_comes_from_ioctl" {
+    assert terminal_size_from(.Some((100, 40)), .None, .None) == (100u64, 40u64)
+}
+
+test "env_wins_over_ioctl_for_one_dimension" {
+    assert terminal_size_from(.Some((100, 40)), .Some("77"), .None) == (77u64, 40u64)
+    assert terminal_size_from(.Some((100, 40)), .Some("0"), .Some("33")) == (100u64, 33u64)
+}
+
+test "live_terminal_size_agrees_with_its_ioctl_result" {
+    provide { std.os.Libc, std.sys.Host } {
+        assert terminal_size() == terminal_size_from(tty_size(), std.sys.Env.var("COLUMNS"), std.sys.Env.var("LINES"))
+    }
+}

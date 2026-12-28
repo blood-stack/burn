@@ -5,4 +5,31 @@ namespace burncore
 @derive(std.Json)
 pub struct ClaudeEvent { key: str, ts: f64, cost: f64 }
 
-pub fn parse_claude_line(path: str, line: str) -> Option<ClaudeEvent> { unported() }
+priv fn claude_count(usage: view std.json.Value, field: str) -> f64 {
+    let value = usage.get_view(field) ?? return 0.0
+    value.as_f64() ?? 0.0
+}
+
+pub fn parse_claude_line(path: str, line: str) -> Option<ClaudeEvent> {
+    let .Ok(doc) = try std.json.Value.parse(line) else { return .None }
+    if member_string(doc, "type", "") != "assistant" { return .None }
+    let message = doc.get_view("message") ?? return .None
+    let usage = message.get_view("usage") ?? return .None
+    if !truthy(.Some(usage)) { return .None }
+    let model = member_string(message, "model", "")
+    if model == "<synthetic>" { return .None }
+    let stamp = member_string(doc, "timestamp", "")
+    let ts = parse_ts(.Some(std.text.replace(stamp, " ", "T"))) ?? return .None
+    let key = if truthy(message.get_view("id")) {
+        "id:${(message.get("id") ?? .Null).encode()}"
+    } else {
+        "fallback:$path\0${(doc.get("uuid") ?? .Null).encode()}"
+    }
+    let family = std.text.lower(model)
+    let rate = if family.contains("opus") { 15.0 } else if family.contains("haiku") { 1.0 } else { 3.0 }
+    let cost = (claude_count(usage, "input_tokens") * rate
+        + claude_count(usage, "cache_read_input_tokens") * (rate / 10.0)
+        + claude_count(usage, "cache_creation_input_tokens") * (rate * 1.25)
+        + claude_count(usage, "output_tokens") * (rate * 5.0)) / 1000000.0
+    .Some(ClaudeEvent { key, ts, cost })
+}

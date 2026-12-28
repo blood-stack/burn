@@ -3,13 +3,41 @@ namespace burn
 
 pub struct Painter { lines: Vec<str>, columns: u64, rows: u64 }
 
-pub fn Painter.new() -> Painter { burncore.unported() }
+pub fn Painter.new() -> Painter { Painter { lines: [], columns: 0, rows: 0 } }
 
 /// Bytes that enter the alternate screen and hide the cursor.
-pub fn enter() -> str { burncore.unported() }
+pub fn enter() -> str { "\u{1b}[?1049h\u{1b}[?25l" }
 
 /// Bytes that show the cursor and leave the alternate screen.
-pub fn leave() -> str { burncore.unported() }
+pub fn leave() -> str { "\u{1b}[?25h\u{1b}[?1049l" }
 
 /// The bytes that turn the previous frame into `lines`; empty when nothing changed.
-pub fn Painter.frame(mut p: Painter, lines: [str], columns: u64, rows: u64) -> std.bytes.Bytes { burncore.unported() }
+pub fn Painter.frame(mut p: Painter, lines: [str], columns: u64, rows: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let begin = "\u{1b}[?2026h"
+    let resized = p.columns != columns || p.rows != rows
+    if resized {
+        p.columns = columns
+        p.rows = rows
+        p.lines.clear()
+        out.push_str(begin)
+        out.push_str("\u{1b}[2J")
+    }
+    let count = std.num.min(lines.len, rows)
+    while p.lines.len() < count { p.lines.push("") }
+    for i in 0u64..p.lines.len() {
+        if i < count {
+            if !resized && lines[i] == p.lines[i] { continue }
+            p.lines[i] = lines[i].clone()
+        } else if p.lines[i].is_empty() { continue }
+        if out.len() == 0 { out.push_str(begin) }
+        out.push_str("\u{1b}[")
+        out.push_u64(i + 1)
+        out.push_str(";1H")
+        if i < count { out.push_str(lines[i]) }
+        out.push_str("\u{1b}[K")
+    }
+    p.lines.truncate(count)
+    if out.len() > 0 { out.push_str("\u{1b}[?2026l") }
+    out
+}

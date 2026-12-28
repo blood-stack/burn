@@ -21,11 +21,81 @@ pub struct Args {
     at: Option<str> = .None,
 }
 
-pub fn Args.is_dashboard(a: Args) -> bool { burncore.unported() }
+pub fn Args.is_dashboard(a: Args) -> bool {
+    !a.json && !a.quiet && !a.model_bench && !a.context &&
+        (a.harness ?? "") == "" && (a.model_role ?? "") == "" && (a.command_role ?? "") == ""
+}
 
-/// Fails with the message after `burn: error: `.
-pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } { burncore.unported() }
+priv fn watch_seconds(value: str) -> f64 fails { burncore.BurnError } {
+    let text = value.trim()
+    let bad = burncore.BurnError { text: "argument --watch: must be a number" }
+    let bytes: [u8] = text
+    for i in 0u64..bytes.len {
+        if bytes[i] == '_' && (i == 0 || i + 1 == bytes.len ||
+            bytes[i-1] < '0' || bytes[i-1] > '9' || bytes[i+1] < '0' || bytes[i+1] > '9') { fail bad }
+    }
+    let seconds = std.num.parse_f64(text.replace("_","")) ?? fail bad
+    if seconds <= 0.0 { fail burncore.BurnError { text: "argument --watch: must be greater than 0" } }
+    seconds
+}
 
-pub fn usage() -> str { burncore.unported() }
+/// Exact flag names only. A negative number after --watch is a value.
+pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } {
+    let a = Args {}
+    let i = 0u64
+    while i < argv.len {
+        let token = argv[i].clone()
+        i += 1
+        let eq = token.find("=") ?? token.len
+        let flag = token[..eq].clone()
+        let value: Option<str> = if eq < token.len { .Some(token[eq+1..].clone()) } else { .None }
+        if flag == "--watch" || flag == "--at" || flag == "--model" || flag == "--command" || flag == "--for" {
+            if value is .None && i < argv.len {
+                let next = argv[i].clone()
+                if !next.starts_with("-") || (try std.num.parse_f64(next)) is .Ok(_) {
+                    value = .Some(next)
+                    i += 1
+                }
+            }
+            if flag == "--watch" {
+                a.watch = .Some(if value is .Some(v) { watch_seconds(v)? } else { DEFAULT_WATCH_SECONDS })
+                continue
+            }
+            if value is .None { fail burncore.BurnError { text: "argument $flag: expected one argument" } }
+            match flag {
+                "--at" => a.at = value
+                "--for" => a.harness = value
+                "--command" => a.command_role = value
+                _ => a.model_role = value
+            }
+            continue
+        }
+        match flag {
+            "--json" => a.json = true
+            "--quiet" => a.quiet = true
+            "--model-bench" => a.model_bench = true
+            "--kimi-bench" => a.model_bench = true
+            "--context" => a.context = true
+            "--once" => a.once = true
+            "--details" => a.details = true
+            "--debug" => a.debug = true
+            "--plain" => a.plain = true
+            "--mobile" => a.mobile = true
+            "--wide" => a.wide = true
+            _ => fail burncore.BurnError { text: "unrecognized arguments: $flag" }
+        }
+        if value is .Some(v) { fail burncore.BurnError { text: "argument $flag: ignored explicit argument '$v'" } }
+    }
+    if a.watch is .Some(_) && a.once { fail burncore.BurnError { text: "--watch and --once cannot be combined" } }
+    if a.mobile && a.wide { fail burncore.BurnError { text: "--mobile and --wide cannot be combined" } }
+    if a.watch is .Some(_) && !a.is_dashboard() { fail burncore.BurnError { text: "--watch only applies to the dashboard" } }
+    a
+}
 
-pub fn help() -> str { burncore.unported() }
+pub fn usage() -> str {
+    "usage: burn [-h] [--version] [--json] [--quiet] [--model-bench] [--context] [--for HARNESS] [--model ROLE] [--command ROLE] [--watch [SECONDS]] [--once] [--details] [--debug] [--plain] [--mobile] [--wide] [--at AT]"
+}
+
+pub fn help() -> str {
+    "🔥 burn · AI quota and pacing\n${usage()}\n\n  --watch [SECONDS]   Refresh the dashboard (default 1s on a terminal). Ctrl-C exits.\n  --once              Print one reading.\n  --mobile | --wide   Force cards or the full table.\n  --plain             Use ASCII without color.\n  --details           Show all windows and reset times.\n  --debug             Include paid model diagnostics.\n  --json | --context  Print state or routing advice.\n  --quiet             Refresh state without printing.\n  --for HARNESS       opencode, claude, codex, firstmate, fish or generic\n  --model ROLE        Print the model for editor, planning, vision, overflow or primary_swarm.\n  --command ROLE      Print the launch command for a role.\n  --model-bench       Compare model costs (alias --kimi-bench).\n  --at AT             Use Toronto wall time without saving state.\n"
+}

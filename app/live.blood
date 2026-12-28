@@ -1,0 +1,164 @@
+/// Only the refresher touches files or starts processes. The UI owns the terminal.
+namespace burn
+
+priv struct LiveConfig {
+    paths: Paths, tz: time.TimeZone, setting: str, interval: u64,
+    fixed: Option<f64>,
+}
+
+priv enum Update { Loading, Reading(burncore.State), Failed(str) }
+
+priv linear struct RefreshJob {
+    config: LiveConfig,
+    updates: std.sync.Sink<Update>,
+    stop: std.sync.Channel<bool>,
+}
+
+priv fn release_job(move job: RefreshJob) {
+    let RefreshJob { config: _, updates, stop } = move job
+    std.sync.Sink.release(move updates)
+    std.sync.Channel.release(move stop)
+}
+
+priv fn refresh_loop(move job: RefreshJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    defer release_job(move job)
+    let cfg = job.config
+    let paths = cfg.paths
+    let cache = open_cache(paths)
+    let save = cfg.fixed is .None
+    let quota = std.json.Value.Null
+    let next_fetch = 0.0
+    let initial = true
+    loop {
+        let now = cfg.fixed ?? std.sys.Clock.wall().ns.to_f64() / 1e9
+        let delay = cfg.interval
+        if initial {
+            initial = false
+            match load_snapshot(paths, now) {
+                .Fresh(v) => { quota = v; next_fetch = now + 30.0 }
+                .Stale { payload, .. } => { quota = payload; delay = 0 }
+                .Missing => { let _ = job.updates.try_send(.Loading) }
+            }
+        }
+        if (now >= next_fetch || !quota.is_object()) && delay != 0 {
+            next_fetch = now + 30.0
+            match try fetch_snapshot_at(paths, now, save) {
+                .Ok(v) => quota = v
+                .Err(e) => {
+                    let _ = job.updates.try_send(.Failed(e.text))
+                    if !save || job.stop.recv_timeout(30_000_000_000) is .Ok(_) { break }
+                    continue
+                }
+            }
+        }
+        if !quota.is_object() {
+            if job.stop.recv_timeout(1_000_000_000) is .Ok(_) { break }
+            continue
+        }
+        match try read_state(paths, cfg.tz, now, quota, save, cfg.setting, mut cache) {
+            .Ok(state) => { let _ = job.updates.try_send(.Reading(state)) }
+            .Err(e) => { let _ = job.updates.try_send(.Failed("state refresh failed: ${e.kind}")) }
+        }
+        if save {
+            if (try cache.save(paths, (now * 1000.0).to_i64(), false)) is .Err(e) {
+                let _ = job.updates.try_send(.Failed("cache write failed: ${e.kind}"))
+            }
+        }
+        let until_fetch = (std.num.max(0.0, next_fetch - now) * 1e9).to_u64()
+        if !save || job.stop.recv_timeout(std.num.min(delay, until_fetch)) is .Ok(_) { break }
+    }
+    if save { cache.save(paths, std.sys.Clock.wall().ns / 1_000_000, true) ?? () }
+}
+
+priv fn reading_time(now: f64, tz: time.TimeZone) -> str {
+    let local = burncore.local_iso(now, tz)
+    "  Updated ${local[11..19]}"
+}
+
+priv fn live(a: Args, cfg: LiveConfig, tty: bool, color: bool) -> u8
+    needs { std.sys.Signals, std.sys.Threads, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let updates = std.sync.Channel.new<Update>(2)
+    defer std.sync.Channel.release(move updates)
+    let stop = std.sync.Channel.new<bool>(1)
+    let cancel = stop.sink()
+    defer std.sync.Sink.release(move cancel)
+    let job = RefreshJob { config: cfg.clone(), updates: updates.sink(), stop: move stop }
+    let worker = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, refresh_loop) {
+        .Ok(handle) => handle
+        .Err(e) => { release_job(move e.arg); fail e.error }
+    }
+    defer {
+        let _ = cancel.try_send(true)
+        std.sys.Thread.join(move worker)
+    }
+    let painter = Painter.new()
+    let widths: Vec<u64> = []
+    let latest: Option<burncore.State> = .None
+    let prior: Option<burncore.State> = .None
+    let error = ""
+    let step = 9u64
+    let loading = false
+    let entered = false
+    defer { if tty && entered { std.sys.Stdio.write_out(leave()) ?? () } }
+    loop {
+        let begin = std.sys.Clock.now()
+        let (cols, rows) = terminal_size()
+        let resized = cols != painter.columns || rows != painter.rows
+        if resized { widths.clear() }
+        let changed = false
+        while updates.try_recv() is .Ok(update) {
+            changed = true
+            match update {
+                .Loading => loading = true
+                .Reading(state) => {
+                    loading = false
+                    if color && cfg.fixed is .None && latest is .Some(old) {
+                        prior = .Some(old.clone())
+                        step = 1
+                    }
+                    latest = .Some(state)
+                    error = ""
+                }
+                .Failed(message) => { loading = false; error = message }
+            }
+        }
+        if changed || (entered && tty && resized) || prior is .Some(_) {
+            let text = ""
+            if latest is .Some(state) {
+                if step < 9 && prior is .Some(old) {
+                    text = dashboard(a, burncore.mix(old, state, step.to_f64() / 9.0), color, cols, mut widths)
+                    step += 1
+                    changed = true
+                } else {
+                    text = dashboard(a, state, color, cols, mut widths)
+                    prior = .None
+                }
+                if tty && cfg.fixed is .None && cols >= 18 {
+                    text.push("\n")
+                    text.push(reading_time(state.generated_ts, cfg.tz))
+                }
+            } else if loading { text = "Loading..." }
+            let warning = if error.is_empty() { "" } else { "burn: $error" }
+            if tty {
+                let lines = std.text.split(text, "\n")
+                let patch = watch_patch(mut painter, lines, cols, rows, WatchOptions { plain: a.plain, color, is_tty: tty }, warning)
+                let bytes = std.bytes.Bytes.new()
+                if !entered { bytes.push_str(enter()); entered = true }
+                bytes.push_bytes(patch.view_of())
+                if bytes.len() > 0 { std.sys.Stdio.write_out(bytes.view_of())? }
+            } else if changed || !entered {
+                if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+                std.sys.Stdio.write_out("$text\n")?
+                entered = true
+            }
+        }
+        let elapsed = std.sys.Clock.now() - begin
+        if elapsed > 33_333_333 { step = 9 }
+        let wait = if prior is .Some(_) { 33_333_333 - std.num.min(elapsed, 33_333_333u64) }
+            else if latest is .None { 5_000_000u64 } else { 50_000_000u64 }
+        if std.sys.Signals.wait(signals, .Some(wait))? is .Some(_) { return 130 }
+    }
+}

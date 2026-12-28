@@ -1,6 +1,6 @@
 /// burn: AI coding quota pace dashboard. `core/` holds the logic, `app/` the entry and all IO,
 /// `golden/` the test-only fixture helpers. Packages in `pkg/` are vendored by `scripts/vendor`.
 Workspace {
-    toolchain: "0.0.22"
+    toolchain: "0.0.25"
     members: ["core", "app", "golden", "gate", "pkg/bsqlite", "pkg/time", "pkg/verify"]
 }

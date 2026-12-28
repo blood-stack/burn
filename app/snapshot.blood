@@ -5,14 +5,86 @@ pub const FRESH_AGE_S: f64 = 60.0
 
 pub enum Snapshot { Fresh(std.json.Value), Stale { payload: std.json.Value, age_s: f64 }, Missing }
 
-pub fn snapshot_path(paths: Paths) -> str { burncore.unported() }
+pub fn snapshot_path(paths: Paths) -> str { std.path.join(paths.state_dir, "quota-snapshot.json") }
 
-pub fn load_snapshot(paths: Paths, now: f64) -> Snapshot needs { std.sys.Fs } { burncore.unported() }
+priv fn read_object(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Ok(doc) = try std.json.Value.parse(raw ?? return .None) else { return .None }
+    if doc.is_object() { .Some(doc) } else { .None }
+}
 
-pub fn fetch_snapshot(paths: Paths, now: f64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { burncore.BurnError } { burncore.unported() }
+pub fn load_snapshot(paths: Paths, now: f64) -> Snapshot needs { std.sys.Fs } {
+    if paths.quota_file is .Some(file) {
+        return .Fresh(read_object(file) ?? return .Missing)
+    }
+    let doc = read_object(snapshot_path(paths)) ?? return .Missing
+    let at = (doc.get("fetched_at") ?? return .Missing).as_f64() ?? return .Missing
+    let payload = doc.get("payload") ?? return .Missing
+    if !payload.is_object() { return .Missing }
+    let age_s = now - at
+    if age_s < FRESH_AGE_S { .Fresh(payload) } else { .Stale { payload, age_s } }
+}
 
-/// The catalog text, through `curl` with an 8 s limit.
-pub fn fetch_catalog(url: str) -> str needs { std.sys.Process } fails { burncore.BurnError } { burncore.unported() }
+priv fn capture(bin: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process } fails { burncore.BurnError } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds * 1000000000u64
+    let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail burncore.BurnError { text: "$bin timed out after ${seconds}s" } }
+            fail burncore.BurnError { text: "$bin: $kind" }
+        }
+    }
+    if output.timed_out { fail burncore.BurnError { text: "$bin timed out after ${seconds}s" } }
+    if output.status != (std.sys.Exit.Code { code: 0u8 }) {
+        let detail = output.stderr.trim()
+        fail burncore.BurnError { text: "$bin exited with ${output.status}: $detail" }
+    }
+    output.stdout
+}
 
-/// Writes `text` to `path` through `path.tmp` and a rename.
-pub fn write_atomic(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { burncore.unported() }
+pub fn fetch_snapshot(paths: Paths, now: f64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { burncore.BurnError } {
+    fetch_snapshot_at(paths, now, true)?
+}
+
+/// A fixed-time read must not update the current snapshot.
+pub fn fetch_snapshot_at(paths: Paths, now: f64, save: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { burncore.BurnError } {
+    if paths.quota_file is .Some(file) {
+        if read_object(file) is .Some(doc) { return doc }
+        fail burncore.BurnError { text: "cannot read a quota JSON object from $file" }
+    }
+    let bin = paths.quota_bin
+    let raw = capture(bin, ["--json", "--max-age", "30s"], 60u64)?
+    let .Ok(payload) = try std.json.Value.parse(raw) else {
+        fail burncore.BurnError { text: "$bin returned invalid JSON" }
+    }
+    if !payload.is_object() { fail burncore.BurnError { text: "$bin returned JSON that is not an object" } }
+    if save {
+        let doc = std.json.object()
+        doc.push("fetched_at", std.json.Value.from_f64(now))
+        doc.push("payload", payload.clone())
+        let path = snapshot_path(paths)
+        if (try write_atomic(path, doc.finish().encode())) is .Err(e) {
+            fail burncore.BurnError { text: "write $path: $e" }
+        }
+    }
+    payload
+}
+
+/// The catalog text, through curl with an 8 s deadline even on a stalled process.
+pub fn fetch_catalog(url: str) -> str needs { std.sys.Process } fails { burncore.BurnError } {
+    capture("curl", ["-fsS", "--max-time", "8", "-H", "Accept: application/json", url.clone()], 8u64)?
+}
+
+/// Use an exclusive sibling temporary file so concurrent refreshes cannot collide.
+pub fn write_atomic(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    }
+    let staged = std.sys.AtomicFile.create(path, 384u32)?
+    if (try std.sys.AtomicFile.write_all(staged, text)) is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}

@@ -1,0 +1,149 @@
+/// Isolated quota and catalog tests. No live subprocess is launched.
+namespace burn
+
+priv layer FakeQuota: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "curl" {
+            assert cmd.timeout_ns == 8000000000u64
+            assert cmd.args == ["-fsS", "--max-time", "8", "-H", "Accept: application/json", "https://example.invalid"]
+            fail std.sys.io(.TimedOut, "curl")
+        }
+        assert cmd.timeout_ns == 60000000000u64
+        assert cmd.args == ["--json", "--max-age", "30s"]
+        assert cmd.program != "never"
+        let code: u8 = if cmd.program == "bad" { 1u8 } else { 0u8 }
+        let stdout = if cmd.program == "array" { "[]" } else { r#"{"providers":[]}"# }
+        std.sys.Output { status: .Code { code }, stdout, stderr: "failure" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+priv fn snapshot_paths(dir: str, bin: str) -> Paths needs { std.sys.Fs } {
+    let p = provide { std.sys.Env.Empty } { Paths.from_env() }
+    p.state_dir = dir.clone()
+    p.quota_bin = bin.clone()
+    p
+}
+
+test "missing_snapshot_then_fetch_writes_the_file_once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, FakeQuota } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = snapshot_paths(d.path(), "quota")
+        assert load_snapshot(p, 100.0) is .Missing
+        assert fetch_snapshot(p, 100.0)?.encode() == r#"{"providers":[]}"#
+        assert load_snapshot(p, 100.0) is .Fresh
+        assert std.sys.Fs.list(d.path())?.len() == 1u64
+    }
+}
+
+priv fn check_snapshot_age(now: f64) -> Snapshot needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let d = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let p = snapshot_paths(d.path(), "never")
+    std.sys.Fs.write_atomic(snapshot_path(p), r#"{"fetched_at":100,"payload":{"providers":[]}}"#)?
+    load_snapshot(p, now)
+}
+
+test "fresh_snapshot_is_served_without_running_the_fetcher" {
+    provide { std.sys.Host } {
+        assert check_snapshot_age(110.0)? is .Fresh
+        assert check_snapshot_age(50.0)? is .Fresh
+    }
+}
+
+test "snapshot_older_than_sixty_seconds_is_stale_with_its_age" {
+    provide { std.sys.Host } {
+        let stale = check_snapshot_age(161.0)?
+        assert stale is .Stale
+        if stale is .Stale { age_s, payload } {
+            assert age_s == 61.0 && payload.encode() == r#"{"providers":[]}"#
+        }
+    }
+}
+
+test "exactly_sixty_seconds_is_stale" {
+    provide { std.sys.Host } { assert check_snapshot_age(160.0)? is .Stale }
+}
+
+priv fn bad_fetch(bin: str, expected: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let d = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let p = snapshot_paths(d.path(), bin)
+    let old = r#"{"fetched_at":100,"payload":{}}"#
+    std.sys.Fs.write_atomic(snapshot_path(p), old)?
+    let result = try fetch_snapshot(p, 300.0)
+    assert result is .Err
+    if result is .Err(e) { assert e.text.contains(expected) }
+    assert std.sys.Fs.read_text(snapshot_path(p))? == old
+}
+
+test "failing_fetch_returns_err_and_leaves_the_old_file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, FakeQuota } { bad_fetch("bad", "exited")? }
+}
+
+test "non_object_response_is_an_error_and_keeps_the_old_file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, FakeQuota } { bad_fetch("array", "object")? }
+}
+
+test "quota_file_replaces_the_subprocess_and_has_no_age_limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, FakeQuota } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = snapshot_paths(d.path(), "never")
+        let file = d.join("fixture.json")?
+        std.sys.Fs.write_atomic(file, r#"{"a":1}"#)?
+        p.quota_file = .Some(file)
+        assert load_snapshot(p, 90000.0) is .Fresh
+        assert fetch_snapshot(p, 90000.0)?.encode() == r#"{"a":1}"#
+        assert std.sys.Fs.list(d.path())?.len() == 1u64
+    }
+}
+
+test "corrupt_snapshot_file_is_missing" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = snapshot_paths(d.path(), "never")
+        for bad in ["bad", "{}", r#"{"fetched_at":23,"payload":[]}"#] {
+            std.sys.Fs.write_atomic(snapshot_path(p), bad)?
+            assert load_snapshot(p, 123.0) is .Missing
+        }
+    }
+}
+
+test "refresh_replaces_the_previous_payload_atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, FakeQuota } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = snapshot_paths(d.path(), "quota")
+        std.sys.Fs.write_atomic(snapshot_path(p), r#"{"fetched_at":0,"payload":{}}"#)?
+        assert load_snapshot(p, 200.0) is .Stale
+        let _ = fetch_snapshot(p, 200.0)?
+        assert load_snapshot(p, 200.0) is .Fresh
+    }
+}
+
+test "catalog fetch times out" {
+    provide { FakeQuota } {
+        let result = try fetch_catalog("https://example.invalid")
+        assert result is .Err
+        if result is .Err(e) { assert e.text.contains("timed out") }
+    }
+}
+
+test "quota snapshots are private and fixed-time refreshes do not persist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, FakeQuota } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = snapshot_paths(d.path(), "quota")
+        let _ = fetch_snapshot_at(p, 10.0, false)?
+        assert std.sys.Fs.list(d.path())?.is_empty()
+        let _ = fetch_snapshot(p, 10.0)?
+        assert (std.sys.Fs.stat(snapshot_path(p))?.mode & 63u16) == 0u16
+    }
+}

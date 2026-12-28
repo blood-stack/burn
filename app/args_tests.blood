@@ -1,0 +1,48 @@
+namespace burn
+
+priv fn rejected(argv: [str]) -> str {
+    match try parse(argv) {
+        .Err(e) => e.text
+        .Ok(_) => ""
+    }
+}
+
+test "every flag sets its field" {
+    let a = parse(["--json","--context","--debug","--details","--once","--plain","--wide","--quiet"])?
+    assert a.json && a.context && a.debug && a.details && a.once && a.plain && a.wide && a.quiet
+    assert parse(["--mobile"])?.mobile
+}
+test "model bench alias" {
+    assert parse(["--kimi-bench"])?.model_bench && parse(["--model-bench"])?.model_bench
+}
+test "bare watch" { assert (parse(["--watch","--plain"])?.watch ?? 0.0) == 1.0 }
+test "inline and separate values" {
+    let a = parse(["--at=t","--for","codex","--model=editor","--command","vision"])?
+    assert (a.at ?? "") == "t" && (a.harness ?? "") == "codex"
+    assert (a.model_role ?? "") == "editor" && (a.command_role ?? "") == "vision"
+}
+test "watch conflicts and invalid seconds" {
+    assert rejected(["--watch","--once"]) == "--watch and --once cannot be combined"
+    assert rejected(["--watch","-1"]) == "argument --watch: must be greater than 0"
+    assert rejected(["--watch=0"]) == "argument --watch: must be greater than 0"
+    assert rejected(["--watch","abc"]) == "argument --watch: must be a number"
+}
+test "mobile wide conflict" { assert rejected(["--mobile","--wide"]) == "--mobile and --wide cannot be combined" }
+test "missing and unknown" {
+    assert rejected(["--model","--plain"]) == "argument --model: expected one argument"
+    assert rejected(["--js"]) == "unrecognized arguments: --js"
+}
+test "usage names burn" { assert usage().starts_with("usage: burn ") }
+test "watch float forms" {
+    assert (parse(["--watch=1_0.5_5"])?.watch ?? 0.0) == 10.55
+    assert (parse(["--watch"," 1e3 "])?.watch ?? 0.0) == 1000.0
+    assert rejected(["--watch=1__0"]) == "argument --watch: must be a number"
+}
+test "watch needs dashboard" { assert rejected(["--watch","--json"]) == "--watch only applies to the dashboard" }
+test "boolean rejects value" { assert rejected(["--json=1"]) == "argument --json: ignored explicit argument '1'" }
+test "help includes watch default" { assert help().contains("--watch") && help().contains("1s") }
+test "cut flags rejected" {
+    for flag in ["--history","--yes","--apply","--revert","--route-opencode","--sync-if-due","--export-history"] {
+        assert rejected([flag.clone()]) == "unrecognized arguments: $flag"
+    }
+}

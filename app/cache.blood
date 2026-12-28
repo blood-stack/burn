@@ -13,20 +13,323 @@ pub struct UsageCache {
     /// Changed since the last save.
     dirty: bool,
     saved_ms: i64,
+    error: Option<DbError> = .None,
 }
 
-pub fn cache_path(paths: Paths) -> str { burncore.unported() }
+pub fn cache_path(paths: Paths) -> str { "${paths.state_dir}/usage-cache.bin" }
 
-pub fn encode_cache(c: UsageCache) -> std.bytes.Bytes { burncore.unported() }
+priv const RECORD_SIZE: u64 = 96
 
-/// `.None` for any malformed, truncated, older or foreign file.
-pub fn decode_cache(bytes: [u8], db_path: str) -> Option<UsageCache> { burncore.unported() }
+priv fn cache_put_string(mut b: std.bytes.Bytes, value: str) {
+    b.push_u32_le(value.len().to_u32())
+    b.push_str(value)
+}
 
-/// Loads the saved cache, or an empty one that the first `refresh` fills.
-pub fn open_cache(paths: Paths) -> UsageCache needs { std.sys.Fs } { burncore.unported() }
+priv fn cache_put_tokens(mut b: std.bytes.Bytes, t: burncore.Tokens, cost: f64) {
+    b.push_u64_le(t.input.to_u64())
+    b.push_u64_le(t.cache_read.to_u64())
+    b.push_u64_le(t.cache_write.to_u64())
+    b.push_u64_le(t.output.to_u64())
+    b.push_u64_le(t.reasoning.to_u64())
+    b.push_u64_le(std.f64.to_bits(cost))
+}
 
-/// Applies the database changes since the last call. An unreadable database changes nothing.
-pub fn UsageCache.refresh(mut c: UsageCache, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+priv fn cache_put_span(mut b: std.bytes.Bytes, s: burncore.Span) {
+    b.push_u32_le(s.at)
+    b.push_u32_le(s.len)
+}
 
-/// Saves when dirty and either `force` or 60 s have passed since the last save.
-pub fn UsageCache.save(mut c: UsageCache, paths: Paths, now_ms: i64, force: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } { burncore.unported() }
+priv fn cache_bits(row: burncore.UsageRow) -> u32 {
+    let f = row.raw_flags
+    let bits: u32 = 0
+    if row.tokens_present { bits += 1 }
+    if f.free_usage_limit { bits += 2 }
+    if f.free_limit { bits += 4 }
+    if f.free_usage_limit_marker { bits += 8 }
+    if f.kimi_k3_1_pro { bits += 16 }
+    if f.deepseek_v4_1_flash { bits += 32 }
+    if f.opendesign { bits += 64 }
+    if f.deepseek_v4_1_flash_free { bits += 128 }
+    bits
+}
+
+/// The variable-size model and Kimi tables precede one byte arena and fixed-width records.
+pub fn encode_cache(c: UsageCache) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(128 + c.rows.arena.len() + c.rows.rows.len() * RECORD_SIZE + c.kimi.len() * 88)
+    b.push_str("BURNUC01")
+    b.push_u32_le(SCHEMA)
+    b.push_u64_le(c.watermark_ms.to_u64())
+    b.push_u64_le(c.reconciled_ms.to_u64())
+    b.push_u64_le(c.kimi_checked_ms.to_u64())
+    b.push_u64_le(c.rows.rows.len())
+    b.push_u64_le(c.rows.arena.len())
+    b.push_u32_le(c.rows.models.len().to_u32())
+    b.push_u32_le(c.kimi.len().to_u32())
+    cache_put_string(mut b, c.db_path)
+    for m in c.rows.models { cache_put_string(mut b, m) }
+    let keys = c.kimi.keys_view()
+    let values = c.kimi.values_view()
+    for i in 0..keys.len() {
+        cache_put_string(mut b, keys[i])
+        cache_put_tokens(mut b, values[i].tokens, values[i].db_cost)
+    }
+    b.push_bytes(c.rows.arena)
+    for row in c.rows.rows {
+        cache_put_span(mut b, row.id)
+        b.push_u64_le(row.created_ms.to_u64())
+        b.push_u64_le(row.updated_ms.to_u64())
+        b.push_u32_le(row.model)
+        cache_put_tokens(mut b, row.tokens, row.cost)
+        cache_put_span(mut b, row.finish)
+        cache_put_span(mut b, row.error)
+        b.push_u32_le(cache_bits(row))
+    }
+    b
+}
+
+priv fn cache_string(b: [u8], mut pos: u64) -> Option<str> {
+    if b.len() - pos < 4 { return .None }
+    let n = std.bytes.load_u32_le(b, pos).to_u64()
+    pos += 4
+    if n > b.len() - pos { return .None }
+    pos += n
+    match try std.text.from_utf8_slice(b[pos - n..pos]) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn cache_span(b: [u8], at: u64) -> burncore.Span {
+    burncore.Span { at: std.bytes.load_u32_le(b, at), len: std.bytes.load_u32_le(b, at + 4) }
+}
+
+priv fn cache_tokens(b: [u8], at: u64) -> burncore.Tokens {
+    burncore.Tokens {
+        input: std.bytes.load_u64_le(b, at).to_i64(),
+        cache_read: std.bytes.load_u64_le(b, at + 8).to_i64(),
+        cache_write: std.bytes.load_u64_le(b, at + 16).to_i64(),
+        output: std.bytes.load_u64_le(b, at + 24).to_i64(),
+        reasoning: std.bytes.load_u64_le(b, at + 32).to_i64(),
+    }
+}
+
+/// Reject damaged, stale or foreign caches before any untrusted span is used.
+pub fn decode_cache(b: [u8], db_path: str) -> Option<UsageCache> {
+    if b.len() < 64 || !std.bytes.eq(b[0..8], b"BURNUC01") || std.bytes.load_u32_le(b, 8) != SCHEMA { return .None }
+    let watermark_ms = std.bytes.load_u64_le(b, 12).to_i64()
+    let reconciled_ms = std.bytes.load_u64_le(b, 20).to_i64()
+    let kimi_checked_ms = std.bytes.load_u64_le(b, 28).to_i64()
+    let n = std.bytes.load_u64_le(b, 36)
+    let arena = std.bytes.load_u64_le(b, 44)
+    let models = std.bytes.load_u32_le(b, 52).to_u64()
+    let entries = std.bytes.load_u32_le(b, 56).to_u64()
+    if n > b.len() / RECORD_SIZE || arena > 4294967295u64 || arena > b.len() - n * RECORD_SIZE { return .None }
+    if watermark_ms < 0 || reconciled_ms < 0 || kimi_checked_ms < 0 { return .None }
+    let pos: u64 = 60
+    let stored_path = cache_string(b, mut pos) ?? return .None
+    if stored_path != db_path { return .None }
+    let rows = burncore.UsageRows.new()
+    for _i in 0..models {
+        let m = cache_string(b, mut pos) ?? return .None
+        rows.models.push(m)
+    }
+    let kimi = std.Map.new<str, burncore.KimiEntry>()
+    for _i in 0..entries {
+        let key = cache_string(b, mut pos) ?? return .None
+        if b.len() - pos < 48 { return .None }
+        let db_cost = std.f64.from_bits(std.bytes.load_u64_le(b, pos + 40))
+        if !std.f64.is_finite(db_cost) { return .None }
+        kimi.insert(key, burncore.KimiEntry { tokens: cache_tokens(b, pos), db_cost })
+        pos += 48
+    }
+    if b.len() - pos != arena + n * RECORD_SIZE || kimi.len() != entries { return .None }
+    rows.arena.push_bytes(b[pos..pos + arena])
+    rows.rows = Vec.with_capacity<burncore.UsageRow>(n)
+    for i in 0..n {
+        let at = pos + arena + i * RECORD_SIZE
+        let id = cache_span(b, at)
+        let finish = cache_span(b, at + 76)
+        let error = cache_span(b, at + 84)
+        let model = std.bytes.load_u32_le(b, at + 24)
+        let cost = std.f64.from_bits(std.bytes.load_u64_le(b, at + 68))
+        let flags = std.bytes.load_u32_le(b, at + 92)
+        let created_ms = std.bytes.load_u64_le(b, at + 8).to_i64()
+        if id.at.to_u64() + id.len.to_u64() > arena || finish.at.to_u64() + finish.len.to_u64() > arena ||
+            error.at.to_u64() + error.len.to_u64() > arena || model.to_u64() >= models ||
+            !std.f64.is_finite(cost) || flags > 255 || (i > 0 && rows.rows[i - 1].created_ms > created_ms) { return .None }
+        rows.rows.push(burncore.UsageRow {
+            id, created_ms, updated_ms: std.bytes.load_u64_le(b, at + 16).to_i64(),
+            model, tokens: cache_tokens(b, at + 28), cost, finish, error,
+            tokens_present: (flags & 1) != 0,
+            raw_flags: burncore.RawFlags {
+                free_usage_limit: (flags & 2) != 0, free_limit: (flags & 4) != 0,
+                free_usage_limit_marker: (flags & 8) != 0, kimi_k3_1_pro: (flags & 16) != 0,
+                deepseek_v4_1_flash: (flags & 32) != 0, opendesign: (flags & 64) != 0,
+                deepseek_v4_1_flash_free: (flags & 128) != 0,
+            },
+        })
+    }
+    .Some(UsageCache { db_path: stored_path, watermark_ms, reconciled_ms, kimi_checked_ms,
+        rows, kimi, dirty: false, saved_ms: 0 })
+}
+
+/// Only ever map files published by atomic rename.
+pub fn open_cache(paths: Paths) -> UsageCache needs { std.sys.Fs } {
+    if (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(cache_path(paths)))) is .Ok(map) {
+        let decoded = decode_cache(map.view_of(), paths.opencode_db)
+        let _ = try std.ReadMap.close(move map)
+        if decoded is .Some(cache) { return cache }
+    }
+    UsageCache {
+        db_path: paths.opencode_db.clone(), watermark_ms: 0, reconciled_ms: 0, kimi_checked_ms: 0,
+        rows: burncore.UsageRows.new(), kimi: std.Map.new<str, burncore.KimiEntry>(), dirty: false, saved_ms: 0,
+    }
+}
+priv fn span_copy(mut arena: std.bytes.Bytes, bytes: [u8]) -> burncore.Span {
+    let at = arena.len()
+    arena.push_bytes(bytes)
+    burncore.Span { at: at.to_u32(), len: bytes.len().to_u32() }
+}
+
+priv fn transfer(mut arena: std.bytes.Bytes, source: burncore.UsageRows, row: burncore.UsageRow) -> burncore.UsageRow {
+    let copied = row
+    copied.id = span_copy(mut arena, source.text(row.id))
+    copied.finish = span_copy(mut arena, source.text(row.finish))
+    copied.error = span_copy(mut arena, source.text(row.error))
+    copied
+}
+
+priv fn same_row(a: burncore.UsageRows, x: burncore.UsageRow, b: burncore.UsageRows, y: burncore.UsageRow) -> bool {
+    x.created_ms == y.created_ms && x.updated_ms == y.updated_ms && x.cost == y.cost &&
+        x.tokens.input == y.tokens.input && x.tokens.output == y.tokens.output &&
+        x.tokens.reasoning == y.tokens.reasoning && x.tokens.cache_read == y.tokens.cache_read &&
+        x.tokens.cache_write == y.tokens.cache_write && cache_bits(x) == cache_bits(y) &&
+        a.models[x.model.to_u64()] == b.models[y.model.to_u64()] &&
+        std.bytes.eq(a.text(x.finish), b.text(y.finish)) && std.bytes.eq(a.text(x.error), b.text(y.error))
+}
+
+/// Index only the delta. Look up borrowed ids, without allocating strings for cached rows.
+priv fn upsert(mut rows: burncore.UsageRows, incoming: burncore.UsageRows) -> bool {
+    if incoming.rows.len() == 0 { return false }
+    let model_ids: Vec<u32> = []
+    for model in incoming.models {
+        let j: u64 = 0
+        while j < rows.models.len() && rows.models[j] != model { j += 1 }
+        if j == rows.models.len() { rows.models.push(model.clone()) }
+        model_ids.push(j.to_u32())
+    }
+    let index = std.Map.with_capacity<str, u64>(incoming.rows.len())
+    let seen: Vec<bool> = []
+    for i in 0..incoming.rows.len() {
+        index.insert(std.text.from_utf8_lossy(incoming.text(incoming.rows[i].id)), i)
+        seen.push(false)
+    }
+    let changed = false
+    let sort = false
+    for i in 0..rows.rows.len() {
+        let old = rows.rows[i]
+        let j = index.lookup_bytes(rows.text(old.id)) ?? continue
+        seen[j] = true
+        let next = incoming.rows[j]
+        if same_row(rows, old, incoming, next) { continue }
+        let copied = transfer(mut rows.arena, incoming, next)
+        copied.model = model_ids[next.model.to_u64()]
+        rows.rows[i] = copied
+        changed = true
+        if old.created_ms != next.created_ms { sort = true }
+    }
+    for j in 0..incoming.rows.len() {
+        if seen[j] { continue }
+        let next = incoming.rows[j]
+        let copied = transfer(mut rows.arena, incoming, next)
+        copied.model = model_ids[next.model.to_u64()]
+        let n = rows.rows.len()
+        if n > 0 && rows.rows[n - 1].created_ms > copied.created_ms { sort = true }
+        rows.rows.push(copied)
+        changed = true
+    }
+    if sort { rows.sort() }
+    changed
+}
+
+/// Reclaim replaced spans along with expired rows.
+priv fn expire(mut rows: burncore.UsageRows, cutoff: i64) -> bool {
+    if rows.rows.len() == 0 || rows.rows[0].created_ms > cutoff { return false }
+    let arena = std.bytes.Bytes.with_capacity(rows.arena.len())
+    let keep: u64 = 0
+    for i in 0..rows.rows.len() {
+        let row = rows.rows[i]
+        if row.created_ms <= cutoff { continue }
+        let retained = transfer(mut arena, rows, row)
+        rows.rows[keep] = retained
+        keep += 1
+    }
+    rows.rows.truncate(keep)
+    rows.arena = arena
+    true
+}
+
+/// Finish all database reads before mutating a usable snapshot.
+priv fn refresh_rows(mut c: UsageCache, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let cutoff = now_ms - 2764800000
+    let cold = c.reconciled_ms == 0
+    let since = if cold { cutoff } else { std.num.max(cutoff, c.watermark_ms - 900000) }
+    let recent = read_rows(c.db_path, .Since(since))?
+    let reconcile = !cold && now_ms - c.reconciled_ms >= 15000
+    let updated = if reconcile {
+        read_rows(c.db_path, .Updated { since_ms: cutoff, after_ms: c.reconciled_ms })?
+    } else { burncore.UsageRows.new() }
+    if cold || now_ms - c.kimi_checked_ms >= 86400000 {
+        c.kimi = kimi_all_time(c.db_path)?
+        c.kimi_checked_ms = now_ms
+        c.dirty = true
+    }
+    if cold {
+        c.rows = recent
+    } else {
+        if upsert(mut c.rows, recent) { c.dirty = true }
+        if upsert(mut c.rows, updated) { c.dirty = true }
+        if expire(mut c.rows, cutoff) { c.dirty = true }
+    }
+    if cold || reconcile {
+        c.reconciled_ms = now_ms
+        c.dirty = true
+    }
+    let n = c.rows.rows.len()
+    if n > 0 { c.watermark_ms = std.num.max(c.watermark_ms, c.rows.rows[n - 1].created_ms) }
+}
+
+/// Applies database changes in memory. A failed read leaves the previous snapshot intact.
+pub fn UsageCache.refresh(mut c: UsageCache, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let result = try refresh_rows(mut c, now_ms)
+    c.error = match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+/// Serialize publishers. Host Fs.write atomically replaces the file with a private sibling.
+priv fn publish_cache(path: str, lock: str, bytes: Vec<u8>) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.wall().ns + 2000000000
+    loop {
+        match move try std.os.lock_file(lock) {
+            .Ok(fd) => {
+                defer { let _ = try std.os.close(move fd) }
+                std.sys.Fs.write(path, bytes)?
+                return
+            }
+            .Err(e) => {
+                if e.code != std.os.EAGAIN || std.sys.Clock.wall().ns >= deadline { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Writes only when dirty, at most once a minute unless forced on exit.
+pub fn UsageCache.save(mut c: UsageCache, paths: Paths, now_ms: i64, force: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    if !c.dirty || (!force && c.saved_ms != 0 && now_ms - c.saved_ms < 60000) { return }
+    std.sys.Fs.make_dir_all(paths.state_dir)?
+    let encoded = encode_cache(c)
+    publish_cache(cache_path(paths), "${paths.state_dir}/usage-cache.lock", std.bytes.Bytes.into_vec(move encoded))?
+    c.dirty = false
+    c.saved_ms = now_ms
+}

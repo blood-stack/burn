@@ -1,0 +1,220 @@
+/// Exercise the cache in a fresh private directory against the recorded databases.
+namespace burn
+
+priv const CACHE_NOW: i64 = 1797361200000
+
+priv fn cache_fixture(dir: str, name: str) -> Paths {
+    let db = "tests/golden/fixtures/$name.db"
+    Paths {
+        home: "", lc: "", state_dir: dir.clone(), opencode_db: db.clone(), db_label: db.clone(),
+        claude_projects: "", codex_config: "", codex_config_src: "", codex_override: false,
+        opencode_bin: "", quota_bin: "", quota_file: .None,
+    }
+}
+
+priv fn load_fixture(p: Paths) -> UsageCache needs { std.sys.Fs, std.sys.Clock } {
+    let c = open_cache(p)
+    c.refresh(CACHE_NOW)
+    c
+}
+
+test "cold_refresh_equals_full_parse" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        assert c.rows.rows.len() == 5
+        assert c.watermark_ms == 1797360300000
+        let all = read_rows(p.opencode_db, .Since(CACHE_NOW - 2764800000))?
+        assert std.json.encode(burncore.workload_from_rows(1797361200.0, c.rows, "db")) == std.json.encode(burncore.workload_from_rows(1797361200.0, all, "db"))
+    }
+}
+
+test "warm_refresh_after_append_equals_full_parse" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        let _ = c.rows.rows.pop()?
+        c.watermark_ms = c.rows.rows[3].created_ms
+        c.save(p, CACHE_NOW, true)?
+        let warm = open_cache(p)
+        warm.refresh(CACHE_NOW + 1000)
+        assert warm.rows.rows.len() == 5
+        assert warm.rows.rows[4].tokens.input == 1200
+        assert warm.dirty
+    }
+}
+
+test "reconciles_a_row_whose_time_updated_rises" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        c.rows.rows[0].tokens.input = 999
+        c.reconciled_ms = c.rows.rows[0].updated_ms - 1
+        c.refresh(CACHE_NOW + 16000)
+        assert c.rows.rows.len() == 5
+        assert c.rows.rows[0].tokens.input == 3000
+        assert c.reconciled_ms == CACHE_NOW + 16000
+    }
+}
+
+test "corrupt_cache_file_is_rebuilt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        std.sys.Fs.write_atomic(cache_path(p), "not a cache")?
+        let c = load_fixture(p)
+        assert c.rows.rows.len() == 5
+        let bytes = encode_cache(c)
+        assert decode_cache(bytes, "elsewhere") is .None
+    }
+}
+
+test "rows_past_the_window_are_dropped" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        c.refresh(CACHE_NOW + 32 * 86400000)
+        assert c.rows.rows.len() == 0
+    }
+}
+
+test "truncated_kimi_map_is_recounted_after_a_day" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "kimi")
+        let c = load_fixture(p)
+        assert c.kimi.len() == 3
+        c.kimi = std.Map.new<str, burncore.KimiEntry>()
+        c.refresh(CACHE_NOW + 86399999)
+        assert c.kimi.len() == 0
+        c.refresh(CACHE_NOW + 86400000)
+        assert c.kimi.len() == 3
+    }
+}
+
+test "kimi_cost_survives_the_cache" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "kimi")
+        let c = load_fixture(p)
+        let key = "row-1797354000000"
+        let entry = c.kimi.get(key)?
+        entry.db_cost = 0.25
+        c.kimi.insert(key.clone(), entry)
+        c.save(p, CACHE_NOW, true)?
+        let warm = open_cache(p)
+        assert warm.kimi.get(key)?.db_cost == 0.25
+        assert warm.kimi.get(key)?.tokens.input == 10000
+    }
+}
+
+test "older_schema_cache_is_rebuilt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        let bytes = std.bytes.Bytes.into_vec(encode_cache(c))
+        bytes[8] = 0
+        std.sys.Fs.write(cache_path(p), bytes)?
+        assert open_cache(p).rows.rows.len() == 0
+        assert load_fixture(p).rows.rows.len() == 5
+    }
+}
+
+test "cached_rows_reproduce_the_database_direct_loaders" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let now = 1797361200.0
+        let names: Vec<str> = ["empty", "rolling", "opendesign", "kimi", "free-limit", "malformed"]
+        for name in names {
+            let paths = cache_fixture(p.state_dir, name)
+            let c = load_fixture(paths)
+            let db = paths.opencode_db.clone()
+            let w = burncore.workload_from_rows(now, c.rows, db)
+            w.kimi_spend = .Some(burncore.kimi_all_time_from_map(c.kimi))
+            assert std.json.encode(w) == std.json.encode(workload(now, db, db))
+            assert std.json.encode(burncore.go_flash_spend_from_rows(now, c.rows, db)) == std.json.encode(go_flash_spend(now, db, db))
+            assert std.json.encode(burncore.opendesign_spend_from_rows(now, c.rows, db)) == std.json.encode(opendesign_spend(now, db, db))
+        }
+    }
+}
+
+test "persisted_cache_rows_reproduce_the_database_direct_quota" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let now = 1797361200.0
+        let names: Vec<str> = ["empty", "rolling", "opendesign", "kimi", "free-limit", "malformed"]
+        for name in names {
+            let paths = cache_fixture(p.state_dir, name)
+            let c = load_fixture(paths)
+            let db = paths.opencode_db.clone()
+            c.save(paths, CACHE_NOW, true)?
+            let warm = open_cache(paths)
+            assert std.json.encode(burncore.detect_free_quota_from_rows(now, warm.rows)) == std.json.encode(detect_free_quota(now, db))
+        }
+    }
+}
+
+test "truncated cache is rebuilt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        let b = encode_cache(c)
+        for n in 0u64..b.len() {
+            assert decode_cache(b.view_range(0, n), p.opencode_db) is .None
+        }
+        b.truncate(b.len() - 1)
+        std.sys.Fs.write_atomic(cache_path(p), b)?
+        assert load_fixture(p).rows.rows.len() == 5
+    }
+}
+
+test "watch refresh does not reread the file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        c.save(p, CACHE_NOW, true)?
+        std.sys.Fs.write_atomic(cache_path(p), "invalid")?
+        c.refresh(CACHE_NOW + 1000)
+        assert !c.dirty
+        assert c.rows.rows.len() == 5
+    }
+}
+
+test "writes are at least 60 s apart" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = cache_fixture(temp.path(), "rolling")
+        let c = load_fixture(p)
+        c.save(p, CACHE_NOW, false)?
+        assert !c.dirty
+        c.refresh(CACHE_NOW + 16000)
+        c.save(p, CACHE_NOW + 59999, false)?
+        assert c.dirty
+        assert open_cache(p).reconciled_ms == CACHE_NOW
+        c.save(p, CACHE_NOW + 60000, false)?
+        assert !c.dirty
+        assert open_cache(p).reconciled_ms == CACHE_NOW + 16000
+    }
+}

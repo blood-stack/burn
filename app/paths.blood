@@ -18,4 +18,21 @@ pub struct Paths {
     quota_file: Option<str>,
 }
 
-pub fn Paths.from_env() -> Paths needs { std.sys.Env, std.sys.Fs } { burncore.unported() }
+pub fn Paths.from_env() -> Paths needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("BURN_HOME") ?? std.sys.Env.var_non_empty("HOME") ?? "/"
+    let lc = std.sys.Env.var_non_empty("BURN_LC") ?? std.path.join(home, "linux-config")
+    let db = std.sys.Env.var_non_empty("BURN_OPENCODE_DB") ?? std.sys.Env.var_non_empty("AI_PACE_OPENCODE_DB") ?? std.path.join(home, ".local/share/opencode/opencode.db")
+    let config = std.sys.Env.var_non_empty("BURN_CODEX_CONFIG") ?? std.sys.Env.var_non_empty("AI_PACE_CODEX_CONFIG") ?? ""
+    Paths {
+        home: home.clone(), lc: lc.clone(),
+        state_dir: std.sys.Env.var_non_empty("BURN_STATE_DIR") ?? std.path.join(home, ".cache/burn"),
+        opencode_db: db.clone(), db_label: db,
+        claude_projects: std.sys.Env.var_non_empty("BURN_CLAUDE_PROJECTS") ?? std.sys.Env.var_non_empty("AI_PACE_CLAUDE_PROJECTS") ?? std.path.join(home, ".claude/projects"),
+        codex_config: if config.is_empty() { std.path.join(home, ".codex/config.toml") } else { config.clone() },
+        codex_config_src: std.path.join(lc, "dot_codex/config.toml"),
+        codex_override: !config.is_empty(),
+        opencode_bin: std.sys.Env.var_non_empty("BURN_OPENCODE_BIN") ?? std.sys.which("opencode", .AllowScripts) ?? std.path.join(home, ".opencode/bin/opencode"),
+        quota_bin: std.sys.Env.var_non_empty("BURN_QUOTA_BIN") ?? "quota-axi",
+        quota_file: std.sys.Env.var_non_empty("BURN_QUOTA_FILE"),
+    }
+}

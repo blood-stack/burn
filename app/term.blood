@@ -1,9 +1,25 @@
 /// Terminal size.
 namespace burn
 
+priv fn dimension(env: Option<str>, tty: u64, fallback: u64) -> u64 {
+    if env is .Some(raw) {
+        let value = std.num.parse_i64(raw.trim()) ?? 0i64
+        if value > 0 { return std.num.min(value.to_u64(), 65535u64) }
+    }
+    if tty > 0 { tty } else { fallback }
+}
+
 /// `(columns, rows)`: `COLUMNS` and `LINES` win per dimension, then the terminal, then `(120, 24)`.
-pub fn terminal_size_from(tty: Option<(u64, u64)>, columns: Option<str>, lines: Option<str>) -> (u64, u64) { burncore.unported() }
+pub fn terminal_size_from(tty: Option<(u64, u64)>, columns: Option<str>, lines: Option<str>) -> (u64, u64) {
+    let (w, h) = tty ?? (0u64, 0u64)
+    (dimension(columns, w, 120), dimension(lines, h, 24))
+}
 
-pub fn tty_size() -> Option<(u64, u64)> needs { std.os.Libc } { burncore.unported() }
+pub fn tty_size() -> Option<(u64, u64)> needs { std.os.Libc } {
+    let size = std.os.term_winsize(1) ?? return .None
+    .Some((size.cols.to_u64(), size.rows.to_u64()))
+}
 
-pub fn terminal_size() -> (u64, u64) needs { std.os.Libc, std.sys.Env } { burncore.unported() }
+pub fn terminal_size() -> (u64, u64) needs { std.os.Libc, std.sys.Env } {
+    terminal_size_from(tty_size(), std.sys.Env.var("COLUMNS"), std.sys.Env.var("LINES"))
+}

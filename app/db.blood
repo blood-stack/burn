@@ -8,15 +8,139 @@ pub struct DbError { message: str, class: str }
 @derive(Copy)
 pub enum RowPred { Since(i64), Updated { since_ms: i64, after_ms: i64 }, KimiLike }
 
-/// Reads the rows `pred` selects, sorted. Retries `Busy` for up to 2 s.
-pub fn read_rows(db: str, pred: RowPred) -> burncore.UsageRows needs { std.sys.Fs, std.sys.Clock } fails { DbError } { burncore.unported() }
+priv fn trap_wrong_owner(wrong: bool) requires !wrong {}
 
-pub fn workload(now: f64, db: str, db_label: str) -> burncore.Workload needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+/// Closes a statement. A wrong owner cannot happen: each statement is prepared on `db`.
+priv fn finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(still) => loop (cur: bsqlite.Statement = move still) {
+            match move bsqlite.Statement.release_closed(move cur) {
+                .None => break,
+                .Some(live) => { trap_wrong_owner(true); continue(move live) }
+            }
+        }
+    }
+}
 
-pub fn kimi_all_time(db: str) -> Map<str, burncore.KimiEntry> needs { std.sys.Fs, std.sys.Clock } fails { DbError } { burncore.unported() }
+priv fn db_read(db_path: str, pred: RowPred) -> burncore.UsageRows needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    let sql = "SELECT id, time_created, time_updated, data FROM session_message WHERE "
+    sql.push(match pred {
+        .Since(_) => "time_created > ?",
+        .Updated { .. } => "time_created > ? AND time_updated > ?",
+        .KimiLike => "data LIKE '%kimi-k3.1-pro%'",
+    })
+    let st = db.prepare(sql)?
+    let rows = burncore.UsageRows.new()
+    let run = try {
+        match pred {
+            .Since(since) => st.bind(1, .Int(since))?,
+            .Updated { since_ms, after_ms } => {
+                st.bind(1, .Int(since_ms))?
+                st.bind(2, .Int(after_ms))?
+            }
+            .KimiLike => (),
+        }
+        while st.step(mut db)? == .Row {
+            let id = match st.column(0)? { .Text(bytes) => bytes, _ => [] }
+            let created = match st.column(1)? { .Int(t) => t, _ => 0i64 }
+            let updated = match st.column(2)? { .Int(t) => t, _ => 0i64 }
+            if st.column(3)? is .Text(data) {
+                let _ = rows.push_message(id, created, updated, data)
+            }
+        }
+    }
+    finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+    // SQL ORDER BY exceeds bsqlite's memory budget on a full 32-day read.
+    rows.sort()
+    rows
+}
 
-pub fn go_flash_spend(now: f64, db: str, db_label: str) -> burncore.GoFlashUsage needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+/// Reads the rows `pred` selects, sorted. Retries Busy for up to 2 s.
+pub fn read_rows(db: str, pred: RowPred) -> burncore.UsageRows needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    if db.is_empty() || (try std.sys.Fs.exists(db)) is .Ok(false) {
+        fail DbError { message: "opencode.db not found", class: "OperationalError" }
+    }
+    let deadline = std.sys.Clock.wall().ns + 2_000_000_000
+    loop {
+        match try db_read(db, pred) {
+            .Ok(rows) => return rows,
+            .Err(e) => {
+                if e is .Busy && std.sys.Clock.wall().ns < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+                let class = match e {
+                    .Corrupt | .Truncated | .InvalidHeader => "DatabaseError",
+                    .Mismatch => "DataError",
+                    _ => "OperationalError",
+                }
+                fail DbError { message: "unable to read opencode.db: $e", class }
+            }
+        }
+    }
+}
 
-pub fn opendesign_spend(now: f64, db: str, db_label: str) -> burncore.OpenDesignUsage needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+pub fn workload(now: f64, db: str, db_label: str) -> burncore.Workload needs { std.sys.Fs, std.sys.Clock } {
+    let source = if db_label.is_empty() { "" } else { db.clone() }
+    let result = try {
+        let rows = read_rows(source, .Since(((now - 259200.0) * 1000.0).to_i64()))?
+        let all = kimi_all_time(source)?
+        let w = burncore.workload_from_rows(now, rows, db_label)
+        w.kimi_spend = .Some(burncore.kimi_all_time_from_map(all))
+        w
+    }
+    match result {
+        .Ok(w) => w,
+        .Err(e) => burncore.Workload {
+            db_path: db_label.clone(), available: false, error: .Some(e.message), kimi_spend: .None,
+            windows: std.Map.new<str, burncore.UsageWindow>(), model_spend_24h: std.Map.new<str, burncore.Spend>(),
+        }
+    }
+}
 
-pub fn detect_free_quota(now: f64, db: str) -> burncore.FlashQuota needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+pub fn kimi_all_time(db: str) -> Map<str, burncore.KimiEntry> needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let rows = read_rows(db, .KimiLike)?
+    let map = std.Map.new<str, burncore.KimiEntry>()
+    for row in rows.rows {
+        if row.tokens_present && rows.model(row) == burncore.KIMI_MODEL {
+            let id = std.text.from_utf8_lossy(rows.text(row.id))
+            map.insert(id, burncore.KimiEntry { tokens: row.tokens, db_cost: row.cost })
+        }
+    }
+    map
+}
+
+pub fn go_flash_spend(now: f64, db: str, db_label: str) -> burncore.GoFlashUsage needs { std.sys.Fs, std.sys.Clock } {
+    let source = if db_label.is_empty() { "" } else { db.clone() }
+    match try read_rows(source, .Since(((now - 2764800.0) * 1000.0).to_i64())) {
+        .Ok(rows) => burncore.go_flash_spend_from_rows(now, rows, db_label),
+        .Err(e) => burncore.GoFlashUsage { available: false, events: [], error: .Some(e.message) }
+    }
+}
+
+pub fn opendesign_spend(now: f64, db: str, db_label: str) -> burncore.OpenDesignUsage needs { std.sys.Fs, std.sys.Clock } {
+    let source = if db_label.is_empty() { "" } else { db.clone() }
+    match try read_rows(source, .Since(((now - 604800.0) * 1000.0).to_i64())) {
+        .Ok(rows) => burncore.opendesign_spend_from_rows(now, rows, db_label),
+        .Err(e) => burncore.OpenDesignUsage { available: false, events: [], spend_7d: 0.0, spend_7d_usd: 0.0, error: .Some(e.message) }
+    }
+}
+
+pub fn detect_free_quota(now: f64, db: str) -> burncore.FlashQuota needs { std.sys.Fs, std.sys.Clock } {
+    match try read_rows(db, .Since(-9223372036854775807i64)) {
+        .Ok(rows) => burncore.detect_free_quota_from_rows(now, rows),
+        .Err(e) => {
+            let quota = burncore.detect_free_quota_unreadable(now, e.class)
+            if e.message == "opencode.db not found" {
+                quota.reason = "OpenCode session DB unavailable; assuming free quota available"
+            }
+            quota
+        }
+    }
+}

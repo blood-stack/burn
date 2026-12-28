@@ -1,0 +1,36 @@
+/// Parity with Python's database loaders on committed SQLite fixtures.
+namespace burn
+
+test "golden_usage_cases_match_python" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for case in burngolden.lines("usage_cases.jsonl")? {
+            let id = burngolden.text(case, "id")
+            let label = burngolden.text(case, "db")
+            let db = "tests/golden/$label"
+            let now = case.get("now")?.as_f64() ?? 0.0
+            let encoded = match burngolden.text(case, "loader") {
+                "load_opencode_workload" => std.json.encode(workload(now, db, label)),
+                "load_go_flash_spend" => std.json.encode(go_flash_spend(now, db, label)),
+                "load_opendesign_spend" => std.json.encode(opendesign_spend(now, db, label)),
+                "detect_free_quota" => std.json.encode(detect_free_quota(now, db)),
+                _ => continue,
+            }
+            let got = std.json.Value.parse(encoded)?
+            let diff = burngolden.json_diff(got, case.get("expected")?) ?? ""
+            std.test.assert_eq("$id: $diff", diff, "")
+            checked += 1
+        }
+        assert checked == 28u64
+    }
+}
+
+test "missing_database_is_reported_not_panicked" {
+    provide { std.sys.Host } {
+        let w = workload(1797361200.0, "tests/golden/missing.db", "missing.db")
+        assert !w.available
+        assert w.error == .Some("opencode.db not found")
+        assert w.windows.len() == 0 && w.model_spend_24h.len() == 0
+        assert !std.sys.Fs.exists("tests/golden/missing.db")?
+    }
+}

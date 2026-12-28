@@ -1,6 +1,6 @@
 # burn: Blood rewrite of quotarev
 
-Status: approved 2026-12-26. `bootstrap`, `sqlite-gate` and `stubs` are done; `width` and stage 2 are merged. Stage 1 state and all 952 rendered frames match. Next: `context` (stage 3).
+Status: the live Linux app is installed. See [live install](live-install.md) for verification and changes to the original schedule.
 
 ## Context
 
@@ -38,7 +38,7 @@ golden cases, and never writes outside `~/.cache/burn`.
 
 | Question | Answer |
 |---|---|
-| Toolchain | `0.0.22`. It is installed in `~/.blood/toolchains/v0.0.22`; scripts export `BLOOD_TOOLCHAIN`. No bump |
+| Toolchain | `0.0.25` for `std.sys.Threads`. The original 0.0.22 pin lacks that service |
 | Packages | `core/` = `burncore`, `app/` = `burn`, `golden/` = `burngolden` (test-only helpers), `pkg/bsqlite`, `pkg/time` |
 | C code | None. Lock, `TIOCGWINSZ`, `SIGINT`, timed subprocess and atomic rename all exist in std at v0.0.22 |
 | State directory | `~/.cache/burn` only |
@@ -258,9 +258,9 @@ merged. The order meets every "Needs" and puts the two largest ports (`build`, `
 - [x] `width` (`167d9a1`)
 - [x] Stage 1 — all 28 golden states match (`pace`, `usage`, `quota`, `bench`, `build`)
 - [x] Stage 2 — all 952 rendered frames match (`text`, `style`, `wrap`, `rows`, `bench-render`, `cards`, `wide`)
-- [ ] Stage 3
-- [ ] Stage 4
-- [ ] Stage 5
+- [x] Stage 3
+- [x] Stage 4
+- [x] Stage 5
 
 For each card, the orchestrator:
 1. runs `scripts/card CARD` in the background;

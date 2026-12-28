@@ -4,8 +4,71 @@ namespace burn
 /// One rendered frame and how long to show it.
 pub struct Frame { text: str, wait_ms: u64 }
 
-pub struct WatchOptions { plain: bool, color: bool, is_tty: bool }
+pub struct WatchOptions { plain: bool, color: bool, is_tty: bool, alt_screen: bool = true }
 
 /// Paints `render_once` until `wait` returns true, which means interrupted. `emit` gets one call per frame.
 /// Returns 130 when interrupted. A failed render keeps the last good frame and shows the error on the last row.
-pub fn watch_dashboard(render_once: () -> Result<Frame, burncore.BurnError>, size: () -> (u64, u64), emit: ([u8]) -> (), wait: (u64) -> bool, options: WatchOptions) -> u8 { burncore.unported() }
+pub fn watch_dashboard(
+    render_once: () -> Result<Frame, burncore.BurnError>,
+    size: () -> (u64, u64),
+    emit: ([u8]) -> (),
+    wait: (u64) -> bool,
+    options: WatchOptions,
+) -> u8 {
+    if wait(0) { return 130 }
+    if options.is_tty {
+        if options.alt_screen { emit(enter()) } else { emit("\u{1b}[?25l") }
+    }
+    let painter = Painter.new()
+    let last: Vec<str> = []
+    let delay = 1000u64
+    loop {
+        let error = ""
+        match render_once() {
+            .Ok(frame) => {
+                delay = frame.wait_ms
+                let end = frame.text.len
+                while end > 0 && frame.text.byte(end - 1) == '\n' { end -= 1 }
+                last = std.text.split(frame.text[0..end].clone(), "\n")
+            }
+            .Err(err) => {
+                let mark = if options.plain { "!" } else { "⚠️" }
+                error = "$mark Refresh failed: ${err.text}"
+            }
+        }
+        if options.is_tty {
+            let (columns, rows) = size()
+            let patch = watch_patch(mut painter, last, columns, rows, options, error)
+            if patch.len() > 0 { emit(patch.view_of()) }
+        } else {
+            let text = std.text.join(last, "\n")
+            if !error.is_empty() {
+                if !text.is_empty() { text.push("\n") }
+                text.push(error)
+            }
+            text.push("\n")
+            emit(text)
+        }
+        if wait(delay) { break }
+    }
+    if options.is_tty {
+        if options.alt_screen { emit(leave()) } else { emit("\u{1b}[?25h") }
+    }
+    130
+}
+
+priv fn watch_patch(mut painter: Painter, last: Vec<str>, columns: u64, rows: u64, options: WatchOptions, error: str) -> std.bytes.Bytes {
+    let lines = last.clone()
+    lines.truncate(rows)
+    if options.color && !options.plain {
+        for i in 0u64..lines.len() {
+            lines[i] = burncore.paint_background_line(lines[i], columns)
+        }
+    }
+    if !error.is_empty() && rows > 0 {
+        lines.truncate(rows - 1)
+        while lines.len() < rows - 1 { lines.push("") }
+        lines.push(error.clone())
+    }
+    painter.frame(lines.view_of(), columns, rows)
+}

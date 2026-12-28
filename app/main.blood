@@ -1,4 +1,103 @@
-/// Entry point. Replace the stub with the real wiring.
+/// Burn command dispatch.
 namespace burn
 
-pub fn main() -> u8 { 0u8 }
+priv fn auto_watch(a: Args, tty: bool) -> bool {
+    tty && a.is_dashboard() && !a.once && a.at is .None
+}
+
+/// Interpret wall time in Toronto, choosing the earlier instant during a fold.
+priv fn at_seconds(text: str, tz: time.TimeZone) -> Option<f64> {
+    if text.len < 19 { return .None }
+    if (try std.time.parse_rfc3339(text)) is .Err(_) &&
+       (try std.time.parse_rfc3339("${text}Z")) is .Err(_) { return .None }
+    let stamp = std.time.parse_rfc3339("${text[..19]}Z") ?? return .None
+    let local = stamp.ns / 1_000_000_000i64
+    let offset = match tz.resolve_local(local) {
+        .Unique(z) => z.offset_secs
+        .Ambiguous { earlier, .. } => earlier.offset_secs
+        .Gap { .. } => return .None
+    }
+    .Some((local - offset.to_i64()).to_f64())
+}
+
+priv fn dashboard(a: Args, state: burncore.State, color: bool, width: u64, mut widths: Vec<u64>) -> str {
+    if a.mobile { return burncore.render_mobile(state, width, a.plain, color, a.details, a.debug) }
+    let limit: Option<u64> = if a.wide { .None } else { .Some(width) }
+    burncore.render(state, a.plain, color, a.details, a.debug, limit, mut widths)
+}
+
+priv fn output(a: Args, state: burncore.State, quota: std.json.Value, color: bool, width: u64) -> str fails { burncore.BurnError } {
+    if a.model_bench {
+        let lines = burncore.render_kimi(state, true, a.plain, color, |text: str, style: Option<str>| -> str {
+            burncore.paint(text, style, a.plain, color)
+        })
+        return burncore.abbrev_ds(std.text.join(lines, "\n"))
+    }
+    if a.json { return burncore.python_json_dumps(burncore.python_state_value(state, quota)) }
+    if a.context { return burncore.context_block(state) }
+    if a.harness is .Some(h) { return burncore.for_harness(state, h)? }
+    let selected = if a.model_role is .Some(_) { a.model_role } else { a.command_role }
+    if selected is .Some(role) {
+        let r = state.roles.clone()
+        let (model, command) = match role {
+            "primary_swarm" => (r.primary_swarm.model, r.primary_swarm.command)
+            "editor" => (r.editor.model, r.editor.command)
+            "planning" => (r.planning.model, r.planning.command)
+            "vision" => (r.vision.model, r.vision.command)
+            "overflow" => (r.overflow.model, r.overflow.command)
+            _ => fail burncore.BurnError { text: "unknown role $role" }
+        }
+        return if a.model_role is .Some(_) { model } else { command }
+    }
+    let widths: Vec<u64> = []
+    dashboard(a, state, color, width, mut widths)
+}
+
+pub fn main() -> u8 needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let argv = std.os.args()
+    for flag in argv {
+        if flag == "--help" || flag == "-h" { std.sys.Stdio.write_out(help())?; return 0 }
+        if flag == "--version" { std.sys.Stdio.write_out("burn 0.1.0\n")?; return 0 }
+    }
+    let a = match try parse(argv.view_of()) {
+        .Ok(value) => value
+        .Err(e) => { std.sys.Stdio.eprintln("${usage()}\nburn: error: ${e.text}"); return 2 }
+    }
+    let paths = Paths.from_env()
+    let setting = std.sys.Env.var("AI_PACE_FREE_FLASH") ?? ""
+    let tz = time.load_system("America/Toronto") ?? {
+        std.sys.Stdio.eprintln("burn: cannot load America/Toronto. Install tzdata.")
+        return 1
+    }
+    let now = if a.at is .Some(text) {
+        at_seconds(text, tz) ?? { std.sys.Stdio.eprintln("burn: invalid --at value: $text"); return 2 }
+    } else { std.sys.Clock.wall().ns.to_f64() / 1e9 }
+    let tty = std.sys.Stdio.is_tty(1)
+    let color = tty && !a.plain && std.sys.Env.var("NO_COLOR") is .None
+    let save = a.at is .None
+    if save { std.sys.Fs.make_dir_all(paths.state_dir)? }
+    if auto_watch(a, tty) || a.watch is .Some(_) {
+        let seconds = a.watch ?? DEFAULT_WATCH_SECONDS
+        let interval = (std.num.min(std.num.max(seconds, 0.2), 86400.0) * 1e9).to_u64()
+        return live(a, LiveConfig { paths, tz, setting, interval, fixed: if save { .None } else { .Some(now) } }, tty, color)?
+    }
+    let quota = match load_snapshot(paths, now) {
+        .Fresh(v) => v
+        _ => {
+            if tty && !a.quiet { std.sys.Stdio.eprintln(if a.plain { "Fetching quota..." } else { "⏳ Fetching quota…" }) }
+            match try fetch_snapshot_at(paths, now, save) {
+                .Ok(v) => v
+                .Err(e) => { std.sys.Stdio.eprintln("burn: quota-axi --json failed: ${e.text}"); return 1 }
+            }
+        }
+    }
+    let cache = open_cache(paths)
+    let state = read_state(paths, tz, now, quota, save, setting, mut cache)?
+    if save { cache.save(paths, (now * 1000.0).to_i64(), true)? }
+    if a.quiet { return 0 }
+    let (width, _) = terminal_size()
+    match try output(a, state, quota, color, width) {
+        .Ok(text) => { std.sys.Stdio.write_out("$text\n")?; 0 }
+        .Err(e) => { std.sys.Stdio.eprintln("burn: ${e.text}"); 2 }
+    }
+}

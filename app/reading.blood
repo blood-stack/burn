@@ -1,0 +1,71 @@
+/// Join quota and local usage at one timestamp.
+namespace burn
+
+priv fn codex_model(paths: Paths) -> Option<str> needs { std.sys.Fs } {
+    for path in [paths.codex_config.clone(), paths.codex_config_src.clone()] {
+        let config: Option<str> = try std.sys.Fs.read_text(path)
+        if config is .Some(text) {
+            for line in text.lines() {
+                let item = line.trim()
+                if item.starts_with("model =") {
+                    let model = item[7..].trim().replace("\"", "").replace("'", "")
+                    if !model.is_empty() { return .Some(model) }
+                }
+            }
+        }
+        if paths.codex_override { break }
+    }
+    .None
+}
+
+priv fn flash_status(paths: Paths, now: f64, save: bool, setting: str, quota: burncore.FlashQuota) -> burncore.FreeFlash
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = "${paths.state_dir}/free-flash.json"
+    let cached: Option<std.json.Value> = try { std.json.Value.parse(std.sys.Fs.read_text(file)?)? }
+    let fetched: Result<str, str> = .Err("offline")
+    if save && burncore.catalog_due(now, setting, cached) {
+        fetched = match try fetch_catalog("https://opencode.ai/zen/v1/models") {
+            .Ok(body) => .Ok(body)
+            .Err(e) => .Err(e.text)
+        }
+    }
+    let guard = burncore.free_flash_guard(now, setting, cached, fetched, quota)
+    if save && guard.store is .Some(doc) { write_atomic(file, doc.encode())? }
+    guard.flash
+}
+
+priv fn read_state(paths: Paths, tz: time.TimeZone, now: f64, quota: std.json.Value, save: bool, setting: str, mut cache: UsageCache) -> burncore.State
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    cache.refresh((now * 1000.0).to_i64())
+    let label = paths.db_label
+    let claude = load_claude_at(paths, now, save)
+    let (usage, detected) = if cache.error is .Some(e) && cache.reconciled_ms == 0 {
+        let work = burncore.Workload {
+            db_path: label.clone(), available: false, error: .Some(e.message.clone()), kimi_spend: .None,
+            windows: std.Map.new<str, burncore.UsageWindow>(), model_spend_24h: std.Map.new<str, burncore.Spend>(),
+        }
+        (burncore.UsageData {
+            workload: work, claude,
+            go_flash: burncore.GoFlashUsage { available: false, events: [], error: .Some(e.message.clone()) },
+            opendesign: burncore.OpenDesignUsage { available: false, events: [], spend_7d: 0.0, spend_7d_usd: 0.0, error: .Some(e.message.clone()) },
+        }, burncore.detect_free_quota_unreadable(now, e.class))
+    } else {
+        let work = burncore.workload_from_rows(now, cache.rows, label)
+        work.kimi_spend = .Some(burncore.kimi_all_time_from_map(cache.kimi))
+        (burncore.UsageData {
+            workload: work, claude,
+            go_flash: burncore.go_flash_spend_from_rows(now, cache.rows, label),
+            opendesign: burncore.opendesign_spend_from_rows(now, cache.rows, label),
+        }, burncore.detect_free_quota_from_rows(now, cache.rows))
+    }
+    let flash = flash_status(paths, now, save, setting, detected)?
+    let state = burncore.build(burncore.BuildInputs {
+        now: now, tz: tz.clone(), quota: quota.clone(), free_flash: .Some(flash), usage: usage, codex_model: codex_model(paths),
+    })
+    if save {
+        let json = burncore.python_json_dumps(burncore.python_state_value(state, quota))
+        write_atomic("${paths.state_dir}/routing-state.json", json)?
+        write_atomic("${paths.state_dir}/context.md", burncore.context_block(state))?
+    }
+    state
+}

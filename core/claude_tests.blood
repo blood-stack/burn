@@ -1,0 +1,29 @@
+/// Assistant message extraction and deduplication keys.
+namespace burncore
+
+test "timestamp_forms_match_python" {
+    for ts in ["2026-12-15T14:00:00Z", "2026-12-15T14:00:00+00:00", "2026-12-15T14:00:00", "2026-12-15 14:00:00"] {
+        let event = parse_claude_line("one", "{\"type\":\"assistant\",\"timestamp\":\"$ts\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1000}}}")
+        assert event is .Some
+        if event is .Some(e) { assert e.ts == 1797343200.0 && e.key == "id:\"m\"" }
+    }
+    assert parse_ts(.Some("2026-12-15T14:00:00.500000Z")) == .Some(1797343200.5)
+}
+
+test "unusable_lines_are_skipped" {
+    assert parse_claude_line("one", "garbage") is .None
+    assert parse_claude_line("one", r#"{"type":"user","timestamp":"2026-12-15"}"#) is .None
+    assert parse_claude_line("one", r#"{"type":"assistant","timestamp":"2026-12-15","message":{"usage":{}}}"#) is .None
+    assert parse_claude_line("one", r#"{"type":"assistant","timestamp":"2026-12-15","message":{"model":"<synthetic>","usage":{"input_tokens":1}}}"#) is .None
+}
+
+test "missing_id_falls_back_to_uuid_and_path" {
+    let line = r#"{"type":"assistant","uuid":"u-1","timestamp":"2026-12-15","message":{"usage":{"input_tokens":1000}}}"#
+    let a = parse_claude_line("one", line)
+    let b = parse_claude_line("two", line)
+    assert a is .Some && b is .Some
+    if a is .Some(x) {
+        assert x.key == "fallback:one\0\"u-1\"" && x.cost == 0.003
+        if b is .Some(y) { assert y.key != x.key }
+    }
+}

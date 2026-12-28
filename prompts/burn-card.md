@@ -7,7 +7,7 @@ Do card {{CARD}} from plans/burn.md, and nothing else.
    sibling _tests.blood. Signatures are fixed; add only the `needs` and `fails` the compiler asks for. If a
    signature cannot work, stop and report why.
 3. Blood is newer than your training. Do not guess syntax or APIs. Use `blood guide TOPIC`,
-   `blood map --sig 'NAME.*'`, or grep in .ref/blood and pkg. Those are v0.0.22; other checkouts are newer
+   `blood map --sig 'NAME.*'`, or grep in .ref/blood and pkg. Those are v0.0.25; other checkouts are newer
    and have functions that do not exist here.
 4. Write the tests first, using the Rust test names. A golden test loops over its cases, asserts the case
    count from the plan, and names the failing case id. Run them and confirm they fail because of the stub.

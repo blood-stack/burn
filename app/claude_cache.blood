@@ -1,4 +1,142 @@
 /// Incremental reading of Claude Code transcripts.
 namespace burn
 
-pub fn load_claude(paths: Paths) -> burncore.ClaudeUsage needs { std.sys.Fs, std.sys.Clock } { burncore.unported() }
+@derive(std.Json)
+priv struct Transcript {
+    size: u64, mtime_ns: i64, offset: u64,
+    events: Vec<burncore.ClaudeEvent>,
+}
+
+@derive(std.Json)
+priv struct ClaudeCache {
+    schema: u32,
+    files: Map<str, Transcript>,
+    dirs: Map<str, i64>,
+    order: Vec<str>,
+}
+
+priv fn empty_claude_cache() -> ClaudeCache {
+    ClaudeCache { schema: 1u32, files: std.Map.new(), dirs: std.Map.new(), order: [] }
+}
+
+/// Cached paths must remain under the selected projects root.
+priv fn child_of(root: str, path: str) -> bool {
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    path.starts_with(prefix) && !path.contains("/../") && !path.ends_with("/..")
+}
+
+priv fn read_claude_cache(path: str, root: str) -> ClaudeCache needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Ok(c) = try std.json.decode<ClaudeCache>(raw ?? return empty_claude_cache()) else { return empty_claude_cache() }
+    if c.schema != 1u32 || !c.dirs.contains(root) || c.order.len() != c.files.len() { return empty_claude_cache() }
+    for dir in c.dirs.keys() {
+        if dir != root && !child_of(root, dir) { return empty_claude_cache() }
+    }
+    for file in c.order {
+        if !child_of(root, file) || !file.ends_with(".jsonl") || !c.files.contains(file) { return empty_claude_cache() }
+    }
+    c
+}
+
+/// SystemFs lists names in sorted order. Files precede subdirectories as in os.walk.
+priv fn walk_claude(dir: str, mut dirs: Map<str, i64>, mut order: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat(dir) else { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    dirs.insert(dir.clone(), meta.modified.ns)
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".jsonl") { order.push(std.path.join(dir, e.name)) }
+    }
+    for e in entries {
+        if e.kind is .Dir { walk_claude(std.path.join(dir, e.name), mut dirs, mut order) }
+    }
+}
+
+priv fn unchanged_tree(c: ClaudeCache, now: f64) -> bool needs { std.sys.Fs } {
+    if c.order.is_empty() { return false }
+    for dir in c.dirs.keys() {
+        let .Ok(meta) = try std.sys.Fs.stat(dir) else { return false }
+        if meta.kind != .Dir || meta.modified.ns.to_f64() / 1000000000.0 > now - 2.0 { return false }
+        if c.dirs.get_cloned(dir) != .Some(meta.modified.ns) { return false }
+    }
+    true
+}
+
+priv fn read_tail(path: str, meta: std.sys.Stat, mut entry: Transcript) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if meta.len <= entry.size || entry.offset > entry.size {
+        entry.offset = 0u64
+        entry.events.clear()
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let data = std.sys.Fs.read_exact_at(fd, entry.offset, meta.len - entry.offset)?
+    // Another process may still be appending the final JSON record.
+    let consumed = meta.len
+    if !data.is_empty() && data[data.len() - 1] != '\n' {
+        let start = match std.bytes.rfind_byte(data, '\n') {
+            .Some(i) => i + 1u64,
+            .None => 0u64,
+        }
+        if (try std.json.Value.parse_bytes(data[start..data.len()])) is .Err {
+            consumed = entry.offset + start
+        }
+    }
+    let raw = std.sys.decode_utf8_lossy(data)
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        if burncore.parse_claude_line(path, line) is .Some(event) { entry.events.push(event) }
+    }
+    entry.offset = consumed
+    entry.size = meta.len
+    entry.mtime_ns = meta.modified.ns
+}
+
+priv fn compare_events(a: burncore.Event, b: burncore.Event) -> std.Ordering {
+    if a.ts < b.ts || (a.ts == b.ts && a.cost < b.cost) { return .Less }
+    if a.ts > b.ts || (a.ts == b.ts && a.cost > b.cost) { return .Greater }
+    .Equal
+}
+
+pub fn load_claude(paths: Paths) -> burncore.ClaudeUsage needs { std.sys.Fs, std.sys.Clock } {
+    load_claude_at(paths, std.sys.Clock.wall().ns.to_f64() / 1000000000.0, true)
+}
+
+/// Fixed-time runs can use the cache without persisting changes.
+pub fn load_claude_at(paths: Paths, now: f64, save: bool) -> burncore.ClaudeUsage needs { std.sys.Fs, std.sys.Clock } {
+    let root = paths.claude_projects
+    let usage = burncore.ClaudeUsage { available: false, events: [] }
+    let .Ok(meta) = try std.sys.Fs.stat(root) else { return usage }
+    if meta.kind != .Dir { return usage }
+    usage.available = true
+    let path = std.path.join(paths.state_dir, "claude-usage-cache.json")
+    let previous = read_claude_cache(path, root)
+    let next = empty_claude_cache()
+    let dirty = false
+    if unchanged_tree(previous, now) {
+        next.dirs = previous.dirs
+        next.order = previous.order
+    } else {
+        walk_claude(root, mut next.dirs, mut next.order)
+        dirty = next.dirs != previous.dirs || next.order != previous.order
+    }
+    let seen = std.Set.new<str>()
+    for file in next.order {
+        let .Ok(stat) = try std.sys.Fs.stat(file) else { continue }
+        if stat.kind != .File { continue }
+        let entry = previous.files.remove(file) ?? Transcript { size: 0, offset: 0, mtime_ns: 0, events: [] }
+        if entry.size != stat.len || entry.mtime_ns != stat.modified.ns || entry.offset > stat.len {
+            if (try read_tail(file, stat, mut entry)) is .Err { continue }
+            dirty = true
+        }
+        for e in entry.events {
+            if seen.insert_str_view(e.key) { usage.events.push(burncore.Event { ts: e.ts, cost: e.cost }) }
+        }
+        next.files.insert(file.clone(), entry)
+    }
+    usage.events.sort_by(compare_events)
+    if save && (dirty || !previous.files.is_empty()) {
+        // Failed reads must be retried on the next walk.
+        next.order = next.files.keys()
+        let _ = try write_atomic(path, std.json.encode(next))
+    }
+    usage
+}

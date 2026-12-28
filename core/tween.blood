@@ -1,6 +1,58 @@
 /// Eases lane numbers between two readings.
 namespace burncore
 
+priv fn blend_number(old: f64, new: f64, t: f64) -> f64 {
+    old + (new - old) * t
+}
+
+priv fn blend_optional(old: Option<f64>, new: Option<f64>, t: f64) -> Option<f64> {
+    let a = old ?? return new
+    let b = new ?? return new
+    .Some(blend_number(a, b, t))
+}
+
+priv fn blend_window(a: LaneWindow, mut b: LaneWindow, t: f64) {
+    b.remaining_pct = blend_number(a.remaining_pct, b.remaining_pct, t)
+    b.projected_remaining_pct = blend_optional(a.projected_remaining_pct, b.projected_remaining_pct, t)
+    b.sustain_pct_day = blend_optional(a.sustain_pct_day, b.sustain_pct_day, t)
+    b.sustain_abs_day = blend_optional(a.sustain_abs_day, b.sustain_abs_day, t)
+    b.burn_multiple = blend_optional(a.burn_multiple, b.burn_multiple, t)
+    b.local_spend_usd = blend_optional(a.local_spend_usd, b.local_spend_usd, t)
+    b.pool = blend_optional(a.pool, b.pool, t)
+}
+
+priv fn blend_lane(a: Lane, mut b: Lane, t: f64) {
+    if a.local_spend is .Some(before) {
+        if b.local_spend is .Some(after) {
+            let spend = after
+            spend.spend_7d_usd = blend_number(before.spend_7d_usd, after.spend_7d_usd, t)
+            spend.pool_7d_usd = blend_number(before.pool_7d_usd, after.pool_7d_usd, t)
+            b.local_spend = .Some(spend)
+        }
+    }
+    for i in 0u64..b.windows.len() {
+        for prev in a.windows {
+            if prev.id == b.windows[i].id {
+                blend_window(prev, mut b.windows[i], t)
+                break
+            }
+        }
+    }
+}
+
 /// `new` with each lane and window number moved from `old` by `t` in 0..=1. Lanes and windows pair by
-/// provider and id; one without a partner is taken from `new` unchanged.
-pub fn mix(old: State, new: State, t: f64) -> State { unported() }
+/// provider and id; one without a partner is taken from `new` unchanged. Reset times switch immediately.
+pub fn mix(old: State, new: State, t: f64) -> State {
+    if t >= 1.0 { return new.clone() }
+    let out = new.clone()
+    let eased = if t <= 0.0 { 0.0 } else { t * t * (3.0 - 2.0 * t) }
+    for i in 0u64..out.lanes.len() {
+        for prev in old.lanes {
+            if prev.provider == out.lanes[i].provider {
+                blend_lane(prev, mut out.lanes[i], eased)
+                break
+            }
+        }
+    }
+    out
+}

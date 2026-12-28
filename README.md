@@ -10,7 +10,7 @@ A single-binary terminal dashboard written in [Blood](https://github.com/anomaly
 
 *Pure Blood · Zero async runtime · Zero TUI framework · Incremental delta caches · Schema v3 JSON*
 
-**Status: prototype.** The data path has passed its first hard gate; the dashboard itself is still landing. The full port plan and schedule live in [`plans/burn.md`](plans/burn.md).
+**Linux dashboard.** [Test the live app](docs/user/burn-testing.md) or review the [port plan](plans/burn.md).
 
 </div>
 
@@ -27,7 +27,7 @@ Most quota trackers tell you *what's left*. That's how paid tokens quietly expir
 - **Feed scripts and agents, not just eyeballs.** `--json`, `--context`, `--for <harness>`, and `--model <role>` expose the exact same routing verdict with zero table overhead.
 - **Never wait on the network to paint.** A background refresher fetches snapshots on its own clock while frames read incremental caches — no multi-second stalls, no full-history re-parses.
 
-> **The lineage:** `ai-pace` (Python, ~5.7 s warm `--json`) → `quotarev` (Rust, ~43.5–51.4 ms warm `--json`) → **`burn`** (Blood, single static binary, pure-Blood SQLite reader, offline goldens).
+> **The lineage:** `ai-pace` (Python, ~5.7 s warm `--json`) → `quotarev` (Rust, ~43.5–51.4 ms warm `--json`) → **`burn`** (Blood, single binary, pure-Blood SQLite reader, offline goldens).
 
 ## Proof: the SQLite gate
 
@@ -46,21 +46,28 @@ PASS decode 73,000 rows, 11.8 MB: CPU p50 14.4 ms (limit 25)
 Excerpt: the concurrent-reader and `quick_check` lines are cut for length. Full
 output, method and the port rules it produced: [`docs/sqlite-gate.md`](docs/sqlite-gate.md).
 
-## Quick start (as it stands today)
+## Quick start
 
-There is no `burn` binary yet; the plan's stage 5 builds it. What runs now:
+Install Blood 0.0.25, Clang 19 or later, Python 3.11+, tzdata, curl and
+`quota-axi`. Set `BLOOD_SRC` to a Blood compiler checkout with tag `v0.0.25`
+if it lives outside `~/coding/blood/official/blood-code`.
 
 ```sh
-git clone https://github.com/blood-stack/burn
-cd burn
-scripts/vendor                             # fetch the pinned Blood packages into pkg/
-blood check core app golden                # type-check the workspace
-scripts/check core/types.blood 2           # one card's done-check
+scripts/build --install
+burn --once --plain --wide
+burn
 ```
 
-Golden fixtures recorded from Python `ai-pace` live in `tests/golden/` and are compared byte for byte; no test needs the network, Python or the live database.
+The installer checks the compiled CLI against offline fixtures before copying
+it to `~/.local/bin/burn`. Add that directory to PATH. On a terminal, `burn`
+refreshes in place until Ctrl-C. Piped output prints one reading. A first run
+builds caches in `~/.cache/burn`. No daemon or shell hook is installed.
 
-## How it will stay fast
+Run `blood test core app golden` for unit and fixture tests. Run
+`scripts/test-cli` after `scripts/build` to check all 19 CLI cases, cached
+startup, resizing and Ctrl-C. See [manual checks](docs/smoke-tests.md).
+
+## How it stays fast
 
 ```text
 quota-axi (30 s)        curl catalog (6 h)        OpenCode SQLite        ~/.claude/projects
@@ -82,7 +89,7 @@ quota-snapshot.json      free-flash.json          usage-cache.bin        claude-
 
 ## Benchmark targets
 
-`scripts/burn-bench` runs alternating `burn` and `quotarev` pairs and gates on these rows; no `burn` numbers exist until the binary lands, so the table stays empty on purpose.
+`scripts/burn-bench` compares the installed binaries with the same quota payload and free Flash override. It reads the live usage database and uses temporary cache directories.
 
 | Row | Measures | Pass |
 | --- | --- | --- |
@@ -98,13 +105,13 @@ quota-snapshot.json      free-flash.json          usage-cache.bin        claude-
 - **`core/` (`burncore`):** pure, deterministic logic — types, the ordered schema-v3 JSON writer, display widths, Toronto DST and pacing math, raw-text `LIKE` usage reducers, the Kimi model bench, the free-flash guard, context blocks, wide and mobile renderers.
 - **`app/` (`burn`):** CLI dispatch, `BURN_*` seams, cache locks and atomic writes, the quota refresher, terminal resize, PTY paint loop.
 - **`golden/` (`burngolden`):** test-only helpers that read the recorded golden cases and report the first JSON difference.
-- **`pkg/` (git-ignored, pinned):** vendored pure-Blood packages, `bsqlite` and `time` at `v0.0.22`.
+- **`pkg/` (git-ignored, pinned):** vendored pure-Blood packages, `bsqlite` and `time` at `v0.0.25`.
 
 ## Tech stack and evidence
 
 | Layer | Choice | Why | Evidence |
 | --- | --- | --- | --- |
-| Language | Blood `0.0.22`, pinned | single static binary, no async runtime, no TUI framework | `workspace.blood`, `scripts/vendor` |
+| Language | Blood `0.0.25`, pinned | single binary, no async runtime, no TUI framework | `workspace.blood`, `scripts/vendor` |
 | SQLite | vendored `pkg/bsqlite`, no C library | reads the live database from pure Blood | `docs/sqlite-gate.md`, `gate/main.blood` |
 | State | `~/.cache/burn`, one mmapped binary cache | warm rebuilds in ~14 ms CPU | `plans/burn.md`, `docs/sqlite-gate.md` |
 | Network | `quota-axi` subprocess and `curl` for the catalog | keeps pre-alpha TLS out of the read path | `plans/burn.md` |
@@ -119,18 +126,18 @@ quota-snapshot.json      free-flash.json          usage-cache.bin        claude-
 
 ## Roadmap
 
-Mirrors the schedule in [`plans/burn.md`](plans/burn.md); one card at a time, each proven before the next starts.
+The [install record](plans/live-install.md) lists the checks for this build.
 
 - [x] Workspace scaffold, vendored packages, recorded goldens
 - [x] SQLite gate on a database copy
 - [x] Types, numeric helpers and stubs
 - [x] Width table
-- [ ] Stage 1 — state: `pace`, `usage`, `quota`, `bench`, `build` (all 28 Python states)
+- [x] Stage 1 — state: `pace`, `usage`, `quota`, `bench`, `build` (all 28 Python states)
 - [x] Stage 2 — screens: `text`, `style`, `wrap`, `rows`, `bench-render`, `cards`, `wide` (all 952 frames)
-- [ ] Stage 3 — output: `context`, `dumps`, `tween`
-- [ ] Stage 4 — data: `args`, `paths`, `term`, `db`, `claude-parse`, `claude-cache`, `cache`, `snapshot`
-- [ ] Stage 5 — app: `paint`, `watch`, `main` (19 CLI cases, no flash)
-- [ ] `burn-bench` against `quotarev`, then install to `~/.local/bin/burn`
+- [x] Stage 3 — output: `context`, `dumps`, `tween`
+- [x] Stage 4 — data: `args`, `paths`, `term`, `db`, `claude-parse`, `claude-cache`, `cache`, `snapshot`
+- [x] Stage 5 — app: `paint`, `watch`, `main` (19 CLI cases, no flash)
+- [x] `burn-bench` against `quotarev`, then install to `~/.local/bin/burn`
 
 ## License
 

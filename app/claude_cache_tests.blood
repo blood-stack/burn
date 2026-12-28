@@ -1,0 +1,144 @@
+/// Read only committed projects or temporary transcripts.
+namespace burn
+
+priv fn claude_paths(dir: str) -> Paths needs { std.sys.Fs } {
+    let p = provide { std.sys.Env.Empty } { Paths.from_env() }
+    p.state_dir = "$dir/state"
+    p.claude_projects = "$dir/projects"
+    p
+}
+
+priv fn sample(id: str, tokens: u64) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-15T14:00:00+00:00\",\"message\":{\"id\":\"$id\",\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":$tokens}}}\n"
+}
+
+priv fn warm_matches_cold(p: Paths) needs { std.sys.Fs, std.sys.Clock } {
+    let warm = load_claude(p)
+    let cold = p.clone()
+    cold.state_dir = "${p.state_dir}/cold"
+    assert std.json.encode(warm) == std.json.encode(load_claude(cold))
+}
+
+test "append_parses_only_new_bytes" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        let file = "${p.claude_projects}/project/log.jsonl"
+        let first = sample("a", 12000)
+        write_atomic(file, first)?
+        assert load_claude(p).events.len() == 1u64
+        let doc = std.json.Value.parse(std.sys.Fs.read_text("${p.state_dir}/claude-usage-cache.json")?)?
+        let entry = (doc.get("files") ?? .Null).get(file) ?? .Null
+        assert (entry.get("offset") ?? .Null).as_f64() == .Some(first.len.to_f64())
+        let second = sample("b", 800)
+        write_atomic(file, "$first$second")?
+        assert load_claude(p).events.len() == 2u64
+        warm_matches_cold(p)
+    }
+}
+
+test "rewrite_with_same_size_reparses" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        let file = "${p.claude_projects}/log.jsonl"
+        write_atomic(file, sample("a", 1000))?
+        std.sys.Fs.set_times(file, .Omit, .At { value: std.time.Timestamp { ns: 1000000000i64 } })?
+        let before = load_claude(p)
+        write_atomic(file, sample("b", 5000))?
+        let after = load_claude(p)
+        assert before.events.len() == 1u64 && after.events.len() == 1u64
+        assert after.events[0].cost != before.events[0].cost
+        warm_matches_cold(p)
+    }
+}
+
+test "truncate_reparses_from_zero" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        let file = "${p.claude_projects}/log.jsonl"
+        let first = sample("x", 10)
+        let second = sample("y", 80)
+        write_atomic(file, "$first$second")?
+        assert load_claude(p).events.len() == 2u64
+        write_atomic(file, first)?
+        assert load_claude(p).events.len() == 1u64
+        warm_matches_cold(p)
+    }
+}
+
+test "missing_projects_dir_is_unavailable" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let usage = load_claude(claude_paths(d.path()))
+        assert !usage.available && usage.events.is_empty()
+    }
+}
+
+test "corrupt_cache_is_rebuilt" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        let cache = "${p.state_dir}/claude-usage-cache.json"
+        write_atomic("${p.claude_projects}/log.jsonl", sample("x", 200))?
+        write_atomic(cache, "not json")?
+        assert load_claude(p).events.len() == 1u64
+        assert std.json.Value.parse(std.sys.Fs.read_text(cache)?)?.is_object()
+        warm_matches_cold(p)
+    }
+}
+
+test "golden_claude_usage_cases" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        let checked: u64 = 0
+        for c in burngolden.lines("usage_cases.jsonl")? {
+            if burngolden.text(c, "loader") != "load_claude_usage" { continue }
+            let db = burngolden.text(c, "db")
+            p.claude_projects = "tests/golden/$db"
+            let got = std.json.Value.parse(std.json.encode(load_claude(p)))?
+            let want = c.get("expected") ?? .Null
+            if burngolden.json_diff(got, want) is .Some(diff) {
+                let id = burngolden.text(c, "id")
+                std.test.fail_msg("$id differs at $diff")
+            }
+            checked += 1
+        }
+        assert checked == 2
+    }
+}
+
+test "appending the rest of a partial line completes the event" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        let file = "${p.claude_projects}/log.jsonl"
+        let first = sample("a", 100)
+        let second = sample("b", 200)
+        write_atomic(file, "$first{\"type\":")?
+        assert load_claude(p).events.len() == 1u64
+        write_atomic(file, "$first$second")?
+        assert load_claude(p).events.len() == 2u64
+        warm_matches_cold(p)
+    }
+}
+
+test "fixed-time Claude load never creates a cache" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = claude_paths(d.path())
+        write_atomic("${p.claude_projects}/log.jsonl", sample("x", 10))?
+        assert load_claude_at(p, 100.0, false).events.len() == 1u64
+        assert (try std.sys.Fs.stat(p.state_dir)) is .Err
+    }
+}

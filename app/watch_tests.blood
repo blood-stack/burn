@@ -1,0 +1,132 @@
+/// Capture each write and stop at a deterministic tick.
+namespace burn
+
+priv struct WatchLog { renders: u64, writes: Vec<str>, waits: Vec<u64> }
+
+priv fn run_watch(options: WatchOptions, columns: u64, rows: u64, frames: [Option<str>], delay: u64) -> WatchLog {
+    let shared = std.sync.Shared.new_mutex<WatchLog>(WatchLog { renders: 0, writes: [], waits: [] })
+    let rc = watch_dashboard(
+        || -> Result<Frame, burncore.BurnError> {
+            let index = std.sync.Shared.with_mutex<WatchLog, u64>(shared, |mut log: WatchLog| -> u64 {
+                let i = log.renders
+                log.renders += 1
+                i
+            })
+            if index < frames.len {
+                if frames[index] is .Some(s) { return .Ok(Frame { text: s.clone(), wait_ms: delay }) }
+            }
+            .Err(burncore.BurnError { text: "boom" })
+        },
+        || -> (u64, u64) { (columns, rows) },
+        |bytes: [u8]| {
+            std.sync.Shared.with_mutex<WatchLog, ()>(shared, |mut log: WatchLog| {
+                log.writes.push(std.text.from_utf8_lossy(bytes))
+            })
+        },
+        |ms: u64| -> bool {
+            std.sync.Shared.with_mutex<WatchLog, bool>(shared, |mut log: WatchLog| -> bool {
+                if ms > 0 { log.waits.push(ms) }
+                log.renders >= frames.len
+            })
+        },
+        options,
+    )
+    assert rc == 130
+    let result = std.sync.Shared.with_mutex<WatchLog, WatchLog>(shared, |mut log: WatchLog| -> WatchLog { log.clone() })
+    std.sync.Shared.release_mutex<WatchLog>(move shared)
+    result
+}
+
+priv fn watch_plain(tty: bool) -> WatchOptions { WatchOptions { plain: true, color: false, is_tty: tty } }
+
+test "non_tty_writes_one_frame_per_tick" {
+    let out = run_watch(watch_plain(false), 40, 4, [.Some("frame\n\n"), .Some("frame")], 250)
+    assert out.writes.len() == 2
+    assert out.writes[0] == "frame\n"
+    assert out.writes[1] == "frame\n"
+    assert out.waits[0] == 250 && out.waits[1] == 250
+}
+
+test "tty_alt_screen_wraps_without_repainting_identical_frames" {
+    let out = run_watch(watch_plain(true), 40, 4, [.Some("x"), .Some("x")], 1000)
+    assert out.writes.len() == 3
+    assert out.writes[0] == enter()
+    assert out.writes[1] == "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1Hx\u{1b}[K\u{1b}[?2026l"
+    assert out.writes[2] == leave()
+}
+
+test "no_alt_screen_when_disabled" {
+    let opts = WatchOptions { plain: true, color: false, is_tty: true, alt_screen: false }
+    let out = run_watch(opts, 40, 2, [.Some("x")], 1000)
+    assert out.writes[0] == "\u{1b}[?25l"
+    assert out.writes[2] == "\u{1b}[?25h"
+}
+
+test "error_frame_uses_the_python_wording_and_keeps_looping" {
+    let out = run_watch(watch_plain(false), 40, 4, [.None, .None], 1000)
+    assert out.renders == 2
+    assert std.text.join(out.writes, "") == "! Refresh failed: boom\n! Refresh failed: boom\n"
+}
+
+test "color_mode_pads_every_line_to_the_terminal_width" {
+    let opts = WatchOptions { plain: false, color: true, is_tty: true }
+    let out = run_watch(opts, 10, 2, [.Some("plain")], 1000)
+    assert out.writes[1].contains("\u{1b}[38;2;230;237;243mplain     \u{1b}[0m")
+}
+
+test "already_painted_lines_are_not_wrapped_twice" {
+    let opts = WatchOptions { plain: false, color: true, is_tty: true }
+    let out = run_watch(opts, 8, 2, [.Some("\u{1b}[38;2;230;237;243mhi\u{1b}[0m")], 1000)
+    assert out.writes[1].contains("\u{1b}[1;1H\u{1b}[38;2;230;237;243mhi      \u{1b}[0m\u{1b}[K")
+}
+
+test "interrupt_before_the_first_frame_exits_130_without_output" {
+    let out = run_watch(watch_plain(true), 40, 2, [], 1000)
+    assert out.writes.len() == 0
+    assert out.renders == 0
+}
+
+test "cached reading appears immediately without loading frame" {
+    let out = run_watch(watch_plain(true), 40, 2, [.Some("cached")], 500)
+    assert out.writes[1].contains("cached")
+    assert !std.text.join(out.writes, "").contains("Loading")
+}
+
+test "refresh failure preserves table and recovery erases error" {
+    let out = run_watch(watch_plain(true), 40, 4, [.Some("table"), .None, .Some("table")], 500)
+    assert out.writes.len() == 5
+    assert out.writes[2] == "\u{1b}[?2026h\u{1b}[4;1H! Refresh failed: boom\u{1b}[K\u{1b}[?2026l"
+    assert out.writes[3] == "\u{1b}[?2026h\u{1b}[4;1H\u{1b}[K\u{1b}[?2026l"
+    assert out.waits[1] == 500
+}
+
+test "both recorded watch cases match final screen text" {
+    provide { std.sys.Host } {
+        let cases = burngolden.lines("watch_cases.jsonl")?
+        assert cases.len() == 2
+        for c in cases {
+            let id = burngolden.text(c, "id")
+            let state = std.json.decode<burncore.State>(c.get("state")?.encode())?
+            let delay = std.json.decode<f64>(c.get("interval")?.encode())?
+            let expected = std.json.decode<Vec<str>>(c.get("frames")?.encode())?
+            assert expected.len() == 2
+            let mins: Vec<u64> = []
+            let text = burncore.render(state, true, false, id == "rolling-throttled-watch", id == "free-limit-throttled-watch", .Some(120), mut mins)
+            let out = run_watch(watch_plain(true), 120, 60, [.Some(text.clone()), .Some(text.clone())], (delay * 1000.0).to_u64())
+            assert out.writes.len() == 3
+            for frame in expected {
+                let screen = "\u{1b}[?2026h\u{1b}[2J"
+                let lines = std.text.split(frame, "\n")
+                for i in 0u64..lines.len() {
+                    screen.push("\u{1b}[")
+                    screen.push_u64(i + 1)
+                    screen.push(";1H")
+                    screen.push(lines[i])
+                    screen.push("\u{1b}[K")
+                }
+                screen.push("\u{1b}[?2026l")
+                std.test.assert_eq(id, out.writes[1], screen)
+            }
+        }
+    }
+}

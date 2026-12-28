@@ -1,0 +1,45 @@
+/// All path lookups use a private environment, including PATH.
+namespace burn
+
+test "from_env_reads_overrides" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("BURN_HOME", "/tmp/home"), ("BURN_LC", "/tmp/lc"), ("BURN_STATE_DIR", "state"),
+        ("BURN_OPENCODE_DB", "db"), ("BURN_CLAUDE_PROJECTS", "projects"),
+        ("BURN_CODEX_CONFIG", "config"), ("BURN_QUOTA_FILE", "file"),
+        ("BURN_OPENCODE_BIN", "oc"), ("BURN_QUOTA_BIN", "qa"),
+        ("AI_PACE_CODEX_CONFIG", "ignored")
+    ])?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs } {
+        let p = Paths.from_env()
+        assert p.home == "/tmp/home" && p.lc == "/tmp/lc"
+        assert p.state_dir == "state" && p.opencode_db == "db" && p.db_label == "db"
+        assert p.claude_projects == "projects" && p.codex_config == "config" && p.codex_override
+        assert p.codex_config_src == "/tmp/lc/dot_codex/config.toml"
+        assert p.quota_file == .Some("file") && p.quota_bin == "qa" && p.opencode_bin == "oc"
+    }
+}
+
+test "fallback_chain_matches_python_constants" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/tmp/home"), ("BURN_HOME", ""), ("PATH", "")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs } {
+        let p = Paths.from_env()
+        assert p.home == "/tmp/home" && p.lc == "/tmp/home/linux-config"
+        assert p.state_dir == "/tmp/home/.cache/burn"
+        assert p.opencode_db == "/tmp/home/.local/share/opencode/opencode.db"
+        assert p.claude_projects == "/tmp/home/.claude/projects"
+        assert !p.codex_override && p.codex_config == "/tmp/home/.codex/config.toml"
+        assert p.quota_file is .None && p.quota_bin == "quota-axi"
+        assert p.opencode_bin == "/tmp/home/.opencode/bin/opencode"
+    }
+}
+
+test "python_alias_vars_are_read_before_defaults" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("AI_PACE_OPENCODE_DB", "db"), ("AI_PACE_CLAUDE_PROJECTS", "cc"), ("AI_PACE_CODEX_CONFIG", "config")
+    ])?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs } {
+        let p = Paths.from_env()
+        assert p.opencode_db == "db" && p.claude_projects == "cc"
+        assert p.codex_config == "config" && p.codex_override
+    }
+}

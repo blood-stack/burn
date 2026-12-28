@@ -36,7 +36,7 @@ if [ ! -d "$tree" ]; then
 fi
 # A fresh worktree has no git-ignored pkg/ or .ref/; seed them from this checkout
 # when the pinned source tag is not available under BLOOD_SRC.
-if [ ! -d "$tree/pkg" ] && [ -d "$root/pkg" ] && [ "$(cat "$root/pkg/.version" 2>/dev/null)" = v0.0.22 ]; then
+if [ ! -d "$tree/pkg" ] && [ -d "$root/pkg" ] && [ "$(cat "$root/pkg/.version" 2>/dev/null)" = v0.0.25 ]; then
   cp -a "$root/pkg" "$tree/pkg"
   [ -d "$tree/.ref" ] || cp -a "$root/.ref" "$tree/.ref"
 fi
@@ -48,7 +48,7 @@ prompt=$(sed "s/{{CARD}}/$card/g" prompts/burn-card.md)
 [ -z "$note" ] || prompt="$prompt
 
 Previous attempt failed: $note"
-export PATH="$HOME/.blood/bin:$PATH" BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.22}"
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
 set +e
 ( cd "$root/$tree" && opencode run -m "$MODEL" "$prompt" ) 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}

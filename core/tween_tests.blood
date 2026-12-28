@@ -1,0 +1,66 @@
+/// Exercise transitions on a real multi-window reading.
+namespace burncore
+
+priv fn tween_pair() -> (State, State) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let cases = burngolden.lines("watch_cases.jsonl")?
+    assert burngolden.text(cases[0], "id") == "rolling-throttled-watch"
+    let old = std.json.decode<State>(cases[0].get("state")?.encode())?
+    let new = old.clone()
+    new.lanes[0].windows[0].remaining_pct = 20.0
+    new.lanes[0].windows[0].burn_multiple = .Some(3.0)
+    new.lanes[0].windows[0].sustain_pct_day = .Some(200.0)
+    (old, new)
+}
+
+test "zero keeps the old numbers" {
+    provide { std.sys.Host } {
+        let (old, new) = tween_pair()?
+        assert std.json.encode(mix(old, new, 0.0)) == std.json.encode(old)
+    }
+}
+
+test "one returns the new reading exactly" {
+    provide { std.sys.Host } {
+        let (old, new) = tween_pair()?
+        assert std.json.encode(mix(old, new, 1.0)) == std.json.encode(new)
+    }
+}
+
+test "midpoint blends corresponding windows even when reordered" {
+    provide { std.sys.Host } {
+        let (old, new) = tween_pair()?
+        new.lanes[0].windows.reverse()
+        let reading = mix(old, new, 0.5)
+        let window = reading.lanes[0].windows[1].clone()
+        assert window.remaining_pct == 60.0
+        assert window.burn_multiple == .Some(1.5)
+        assert window.sustain_pct_day == .Some(600.0)
+        assert reading.lanes[0].windows[0].remaining_pct == 70.0
+    }
+}
+
+test "added and removed lanes use new membership" {
+    provide { std.sys.Host } {
+        let (old, new) = tween_pair()?
+        new.lanes[0].provider = "added"
+        new.lanes.truncate(1)
+        let reading = mix(old, new, 0.25)
+        assert reading.lanes.len() == 1
+        assert reading.lanes[0].provider == "added"
+        assert reading.lanes[0].windows[0].remaining_pct == 20.0
+    }
+}
+
+test "labels and reset times switch at start" {
+    provide { std.sys.Host } {
+        let (old, new) = tween_pair()?
+        new.lanes[0].status = "THROTTLE"
+        new.lanes[0].windows[0].label = "later"
+        new.lanes[0].windows[0].resets_in_seconds = .Some(30)
+        let reading = mix(old, new, 0.0)
+        assert reading.lanes[0].status == "THROTTLE"
+        assert reading.lanes[0].windows[0].label == "later"
+        assert reading.lanes[0].windows[0].resets_in_seconds == .Some(30)
+        assert reading.lanes[0].windows[0].remaining_pct == 100.0
+    }
+}

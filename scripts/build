@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Compile the native dashboard. Install only when requested.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+  ''|--install) ;;
+  *) echo 'usage: scripts/build [--install]' >&2; exit 2 ;;
+esac
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="${BLOOD_CC:-$PWD/scripts/cc}"
+scripts/vendor
+mkdir -p build
+echo '🔨 Building burn…' >&2
+blood build burn.main --release -o build/burn >&2
+target=$PWD/build/burn
+if [[ ${1:-} == --install ]]; then
+  scripts/test-cli "$target" >&2
+  target=$HOME/.local/bin/burn
+  install -Dm755 build/burn "$target"
+fi
+echo "$target"

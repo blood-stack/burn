@@ -89,12 +89,23 @@ if [ -z "${quota}" ]; then
   printf 'error: no quota fixture found; set BURN_BENCH_QUOTA_FILE to a quota-snapshot.json\n' >&2
   exit 1
 fi
-cp "${quota}" "${tmp}/quota-snapshot.json"
+python3 - "${quota}" "${tmp}/quota-snapshot.json" <<'PYTHON' || exit 1
+import json, sys
+with open(sys.argv[1]) as src:
+    doc = json.load(src)
+payload = doc.get("payload", doc)
+if not isinstance(payload.get("providers"), list):
+    sys.exit("error: quota fixture has no providers")
+with open(sys.argv[2], "w") as dst:
+    json.dump(payload, dst)
+PYTHON
 chmod a-w "${tmp}/quota-snapshot.json"
 
 say "burn bench · ${RUNS} ${run_word} after 1 warmup · load ${load} on ${cores} cores"
 say "quota fixture: ${quota}"
 
+# Pin the same catalog decision so neither command fetches a catalog during timing.
+export AI_PACE_FREE_FLASH=on
 export BURN_STATE_DIR="${tmp}/burn" QUOTAREV_STATE_DIR="${tmp}/quotarev"
 export BURN_QUOTA_FILE="${tmp}/quota-snapshot.json" QUOTAREV_QUOTA_FILE="${tmp}/quota-snapshot.json"
 
@@ -173,19 +184,8 @@ import os, pty, resource, select, signal, subprocess, sys, time
 burn, qrev, bd, qd, out = sys.argv[1:6]
 
 
-def state_bytes(side):
-    total = 0
-    for root, _dirs, files in os.walk(side):
-        for name in files:
-            try:
-                total += os.path.getsize(os.path.join(root, name))
-            except OSError:
-                pass
-    return total
-
-
 def pty_run(binary, side, seconds, stop_on_first_table):
-    start_disk = state_bytes(side)
+    written = 0
     master, slave = pty.openpty()
     env = dict(os.environ)
     env.pop("NO_COLOR", None)
@@ -216,12 +216,15 @@ def pty_run(binary, side, seconds, stop_on_first_table):
                 break
             terminal_bytes += len(chunk)
             recording.extend(chunk)
-            if first is None and b"Loading" not in chunk and terminal_bytes > 0:
+            if first is None and b"Lane" in recording and b"Best for" in recording:
                 first = (time.monotonic() - started) * 1000.0
                 if stop_on_first_table:
                     break
     finally:
         if proc.poll() is None:
+            # Linux accounts same-size rewrites even when directory size stays flat.
+            with open(f"/proc/{proc.pid}/io") as counters:
+                written = int(dict(line.split(": ") for line in counters)["write_bytes"])
             proc.send_signal(signal.SIGINT)
             try:
                 proc.wait(timeout=3)
@@ -237,7 +240,7 @@ def pty_run(binary, side, seconds, stop_on_first_table):
         "sync_open": data.count(b"\x1b[?2026h"),
         "sync_close": data.count(b"\x1b[?2026l"),
     }
-    return first, cpu, terminal_bytes, state_bytes(side) - start_disk, a6
+    return first, cpu, terminal_bytes, written, a6
 
 
 def row(*cells):
@@ -248,7 +251,7 @@ def row(*cells):
 bf, _bc, _bt, _bdk, _ba6 = pty_run(burn, bd, 6.0, True)
 qf, _qc, _qt, _qdk, _qa6 = pty_run(qrev, qd, 6.0, True)
 row("A3", "--watch, first real table",
-    "" if bf is None else "%.1f" % bf, "" if qf is None else "%.1f" % qf, "", "")
+    "" if bf is None else "%.1f" % bf, "" if qf is None else "%.1f" % qf, "%.1f" % _bc, "%.1f" % _qc)
 
 b = pty_run(burn, bd, 45.0, False)
 q = pty_run(qrev, qd, 45.0, False)
@@ -286,7 +289,7 @@ def paired(id_, check, budget, abs_budget=None):
     note = r[7] if len(r) > 7 else ""
     if None in (bw, qw, bc, qc):
         return (id_, check, "-", "-", budget, "fail", "missing timing")
-    ok = True
+    ok = not note
     if bw > qw * 1.05:
         ok = False; note = "wall %.1f ms > quotarev %.1f ms" % (bw, qw)
     if bc > qc * 1.05:

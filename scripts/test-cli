@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Compare the built app with the recorded read-only CLI runs."""
+import datetime
+import difflib
+import json
+import os
+import pty
+import select
+import signal
+import termios
+import time
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "build/burn"
+golden = root / "tests/golden"
+
+
+def records(name):
+    return {v["id"]: v for v in map(json.loads, (golden / name).read_text().splitlines())}
+
+
+cases = records("cli_cases.jsonl")
+del cases["history-empty"]
+assert len(cases) == 19
+quota = records("state_cases.jsonl")["rolling-throttled"]["quota"]
+flash = json.loads(cases["json"]["stdout"])["free_flash"]
+status = {key: flash[key] for key in ("enabled", "reason", "limits")}
+failures = []
+with tempfile.TemporaryDirectory() as tmp:
+    tree = Path(tmp)
+    shutil.copytree(golden / "fixtures", tree / "fixtures")
+    for name, case in cases.items():
+        home = tree / "cli" / name
+        state = home / "state"
+        state.mkdir(parents=True)
+        (home / "codex").mkdir()
+        (home / "codex/config.toml").write_text('model = "gpt-5.5-codex"\n')
+        (home / "quota.json").write_text(json.dumps(quota))
+        at = datetime.datetime.fromisoformat(case["argv"][1]).timestamp()
+        cache = state / "free-flash.json"
+        cache.write_text(json.dumps(dict(checked_at=at - 60, status=status)))
+        stamp = cache.stat().st_mtime_ns
+        env = {k: v.replace("<root>", str(home)) for k, v in case["env"].items()}
+        env.update(BURN_STATE_DIR=str(state), BURN_QUOTA_FILE=str(home / "quota.json"), PATH="/nonexistent")
+        run = subprocess.run([binary, *case["argv"]], cwd=tree, env=env, timeout=15,
+                             capture_output=True, text=True)
+        err = case["stderr"].replace("ai-pace:", "burn:")
+        if err.startswith("usage:"):
+            assert run.stderr.startswith("usage: burn "), name
+            err = run.stderr.splitlines()[0] + "\n" + err.splitlines()[-1].removeprefix("executable_") + "\n"
+        assert list(state.iterdir()) == [cache] and cache.stat().st_mtime_ns == stamp, name
+        if (run.returncode, run.stdout, run.stderr) != (case["exit"], case["stdout"], err):
+            failures.append(name)
+            print(name, run.returncode, run.stderr[:300])
+            print("".join(difflib.unified_diff(case["stdout"].splitlines(True),
+                                               run.stdout.splitlines(True), n=0))[:500])
+    assert not failures, failures
+
+    # A cached launch must paint the table first, even if the first read is slow.
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (30, 130))
+    env["AI_PACE_FREE_FLASH"] = "on"
+    watch = subprocess.Popen([binary], cwd=tree, env=env, stdin=slave, stdout=slave,
+                             stderr=slave, start_new_session=True)
+    os.close(slave)
+    recording = bytearray()
+
+    def until(marker, count=1):
+        end = time.monotonic() + 8
+        while recording.count(marker) < count:
+            assert select.select([master], [], [], max(0, end - time.monotonic()))[0], marker
+            recording.extend(os.read(master, 65536))
+
+    try:
+        until(b"Updated ", 2)
+        assert b"Lane" in recording and b"Loading" not in recording
+        assert recording.count(b"\x1b[2J") == 1
+        termios.tcsetwinsize(master, (30, 44))
+        until(b"\x1b[2J", 2)
+        watch.send_signal(signal.SIGINT)
+        until(b"\x1b[?25h\x1b[?1049l")
+        assert watch.wait(timeout=4) == 130
+        assert recording.count(b"\x1b[?2026h") == recording.count(b"\x1b[?2026l")
+    finally:
+        if watch.poll() is None:
+            watch.kill()
+            watch.wait()
+        os.close(master)
+print("PASS cached watch, refresh, resize and Ctrl-C")
+print("PASS 19 CLI cases, no --at state writes")
