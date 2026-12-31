@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile the native dashboard. Install only when requested.
+# Compile the native dashboard and, when installing, the browser app it serves. Install only when requested.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in
@@ -16,5 +16,11 @@ if [[ ${1:-} == --install ]]; then
   scripts/test-cli "$target" >&2
   target=$HOME/.local/bin/burn
   install -Dm755 build/burn "$target"
+  echo '🌐 Staging the web dashboard…' >&2
+  web/scripts/build >&2
+  webdir=$HOME/.local/share/burn/web
+  rm -rf "$webdir"
+  install -d "$webdir"
+  cp -a web/dist/. "$webdir/"
 fi
 echo "$target"

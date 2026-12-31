@@ -1,0 +1,196 @@
+/// The read-only web dashboard: its document, the fixed files it serves and its loopback listener.
+namespace burn
+
+/// The browser app's document beside the terminal state, replaced after every reading.
+pub fn web_path(paths: Paths) -> str { std.path.join(paths.state_dir, "web.json") }
+
+/// `BURN_WEB_DIR` or `~/.local/share/burn/web`, where `scripts/build --install` stages the app.
+pub fn web_dir(paths: Paths) -> str needs { std.sys.Env } {
+    let chosen = std.sys.Env.var_non_empty("BURN_WEB_DIR") ?? ""
+    if !chosen.is_empty() { return chosen }
+    std.path.join(paths.home, ".local/share/burn/web")
+}
+
+/// The document one reading hands the browser: the state's words, the refresh's own rows and
+/// Claude events, and the recorded quota samples. Claude is re-read without saving because the
+/// refresh already updated its cache; this pass only stats what changed.
+pub fn web_document(paths: Paths, state: burncore.State, rows: burncore.UsageRows, tz: time.TimeZone, now: f64) -> burncore.WebState
+    needs { std.sys.Fs, std.sys.Clock } {
+    let claude = load_claude_at(paths, now, false)
+    let events: Vec<burncore.Event> = claude.events.clone()
+    burncore.web_state(state, rows, events, load_history(paths), tz)
+}
+
+/// One staged file: the URL path, the name under the web directory, and its MIME type.
+priv struct WebFile {
+    path: str,
+    name: str,
+    mime: str,
+}
+
+/// Every file the browser asks for, by exact name. A request path is never joined to a directory.
+priv const WEB_FILES: [WebFile; 19] = [
+    WebFile { path: "/", name: "index.html", mime: "text/html; charset=utf-8" },
+    WebFile { path: "/index.html", name: "index.html", mime: "text/html; charset=utf-8" },
+    WebFile { path: "/style.css", name: "style.css", mime: "text/css; charset=utf-8" },
+    WebFile { path: "/burn.js", name: "burn.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/host.js", name: "host.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/render.js", name: "render.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/window.js", name: "window.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/abi.js", name: "abi.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/editor.js", name: "editor.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/trap.js", name: "trap.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/atlas.js", name: "atlas.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/frost.js", name: "frost.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/triangles.js", name: "triangles.js", mime: "text/javascript; charset=utf-8" },
+    WebFile { path: "/ui.wgsl", name: "ui.wgsl", mime: "text/plain; charset=utf-8" },
+    WebFile { path: "/surface.wasm", name: "surface.wasm", mime: "application/wasm" },
+    WebFile { path: "/inter-latin.woff2", name: "inter-latin.woff2", mime: "font/woff2" },
+    WebFile { path: "/INTER-OFL.txt", name: "INTER-OFL.txt", mime: "text/plain; charset=utf-8" },
+    WebFile { path: "/PORAUI-NOTICE.txt", name: "PORAUI-NOTICE.txt", mime: "text/plain; charset=utf-8" },
+    WebFile { path: "/PORAUI-LICENSE.txt", name: "PORAUI-LICENSE.txt", mime: "text/plain; charset=utf-8" },
+]
+
+priv const WEB_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+
+/// Five seconds in serve mode, so a reading reaches the page as quickly as the terminal.
+priv const SERVE_INTERVAL_NS: u64 = 5_000_000_000u64
+
+/// Loopback with a 256 KiB request bound; no request body is ever read.
+priv fn options() -> http.ServeOptions {
+    http.ServeOptions { addr: http.LOOPBACK, config: http.Config { max_body: 262144 } }
+}
+
+/// The file table entry for a route id, or `.None` outside it.
+priv fn web_file(id: u32) -> Option<WebFile> {
+    if id == 0u32 { return .None }
+    let index = id.to_u64() - 1u64
+    if index >= WEB_FILES.len { return .None }
+    .Some(WEB_FILES[index].clone())
+}
+
+/// The hostname of a Host header without its port, lowercased.
+priv fn web_host_name(authority: str) -> str {
+    let head = authority[..(authority.find(":") ?? authority.len)].clone()
+    std.text.lower(head.trim())
+}
+
+/// This machine's loopback, its own name and the tailnet are the only accepted hosts; every
+/// other name answers 403, which blocks DNS rebinding.
+priv fn web_host_ok(authority: str) -> bool {
+    let name = web_host_name(authority)
+    if name == "127.0.0.1" || name == "localhost" { return true }
+    name.len > 7u64 && name.ends_with(".ts.net")
+}
+
+/// Whether the staged page exists, so `--serve` can fail with an actionable message instead of
+/// starting a server that answers 404 for everything.
+priv fn web_page_staged(files: str) -> bool needs { std.sys.Fs } {
+    let .Ok(page) = try std.sys.Fs.exists(std.path.join(files, "index.html")) else { return false }
+    page
+}
+
+/// The one document on every answer: no sniffing and a same-origin content policy.
+priv fn web_secure(move res: http.Response) -> http.Response {
+    res.with_header("X-Content-Type-Options", "nosniff").with_header("Content-Security-Policy", WEB_CSP)
+}
+
+/// The last good reading, never cached, or 503 while there is none.
+priv fn web_state_reply(path: str) -> http.Response needs { std.sys.Fs } {
+    let body: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = body else { return http.Response.status(503u16) }
+    let .Ok(doc) = try std.json.Value.parse(text) else { return http.Response.status(503u16) }
+    if !doc.is_object() { return http.Response.status(503u16) }
+    http.Response.text(200u16, text).with_content_type("application/json; charset=utf-8").with_header("Cache-Control", "no-store")
+}
+
+/// One staged file by its table name, or 404 when staging left it out.
+priv fn web_file_reply(files: str, file: WebFile) -> http.Response needs { std.sys.Fs } {
+    let body: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(files, file.name))
+    let .Some(bytes) = body else { return http.Response.status(404u16) }
+    http.Response.bytes(200u16, bytes).with_content_type(file.mime)
+}
+
+/// The dashboard's GET and HEAD surface: `/api/state` plus the fixed file table.
+priv layer WebFiles(move files: str, move state: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/state", 0u32)?
+        for i in 0u64..WEB_FILES.len {
+            b.add(.Get, WEB_FILES[i].path.clone(), (i + 1u64).to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = if !web_host_ok(req.header("Host") ?? "") {
+            http.Response.status(403u16)
+        } else if http.unmatched_response(req) is .Some(miss) {
+            miss
+        } else if req.route_id() == 0u32 {
+            web_state_reply(state)
+        } else {
+            match web_file(req.route_id()) {
+                .Some(file) => web_file_reply(files, file)
+                .None => http.Response.status(404u16)
+            }
+        }
+        web_secure(move answer)
+    }
+}
+
+/// Refreshes the terminal state and `web.json` every five seconds while serving the app on
+/// `127.0.0.1:port` until Ctrl-C or SIGTERM.
+pub fn web_serve(paths: Paths, tz: time.TimeZone, setting: str, port: u16) -> u8
+    needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.os.Libc }
+    fails { std.sys.IoError } {
+    let files = web_dir(paths)
+    if !web_page_staged(files) {
+        std.sys.Stdio.eprintln("burn: no web page in $files. Run scripts/build --install.")
+        return 1
+    }
+    // Open the watcher before spawning, so the refresher inherits the blocked signal mask.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(signals) ?? () }
+    let updates = std.sync.Channel.new<Update>(2)
+    defer std.sync.Channel.release(move updates)
+    let stop = std.sync.Channel.new<bool>(1)
+    let cancel = stop.sink()
+    defer std.sync.Sink.release(move cancel)
+    let job = RefreshJob {
+        config: LiveConfig {
+            paths: paths.clone(), tz: tz.clone(), setting: setting.clone(),
+            interval: SERVE_INTERVAL_NS, fixed: .None, web: true,
+        }
+        updates: updates.sink()
+        stop: move stop
+    }
+    let worker = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, refresh_loop) {
+        .Ok(handle) => handle
+        .Err(e) => {
+            release_job(move e.arg)
+            std.sys.Stdio.eprintln("burn: cannot start the refresher")
+            return 1
+        }
+    }
+    defer {
+        let _ = cancel.try_send(true)
+        std.sys.Thread.join(move worker)
+    }
+    let state = web_path(paths)
+    provide { WebFiles(move files, move state) } {
+        let listener = match try http.listen_on(http.LOOPBACK, port) {
+            .Ok(fd) => fd
+            .Err(e) => {
+                std.sys.Stdio.eprintln("burn: cannot serve on 127.0.0.1:$port: ${e.kind}")
+                return 1
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("burn: serving http://127.0.0.1:$port")
+        let served: Option<()> = try http.serve_on_signals(listener, signals, options(), { _ => .Continue })
+        if served.is_none() {
+            std.sys.Stdio.eprintln("burn: the web server stopped")
+            return 1
+        }
+        0
+    }
+}

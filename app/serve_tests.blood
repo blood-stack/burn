@@ -1,0 +1,171 @@
+/// The web server: whose Host it answers, what it serves, and the flags that start it.
+namespace burn
+
+priv fn serve_rejected(argv: [str]) -> str {
+    match try parse(argv) {
+        .Err(e) => e.text
+        .Ok(_) => ""
+    }
+}
+
+/// One staged page, one stylesheet and a web state, returning the state path.
+priv fn serve_write(files: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic(std.path.join(files, "index.html"), "<!doctype html><title>burn</title>")?
+    write_atomic(std.path.join(files, "style.css"), "body{color:#e6edf3}")?
+    let state = std.path.join(files, "web.json")
+    write_atomic(state, "{\"schema\":1,\"demo\":false,\"lanes\":[]}")?
+    state
+}
+
+/// One request through the dashboard layer, without a socket.
+priv fn serve_call(files: str, state: str, req: http.TestReq) -> http.TestRes needs { std.sys.Fs } {
+    provide { WebFiles(move files.clone(), move state.clone()) } {
+        http.call_req(req)
+    }
+}
+
+test "the server binds IPv4 loopback only" {
+    assert options().addr == 0x7f000001u32
+}
+
+test "only loopback, localhost and tailnet hosts are served" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        for host in ["127.0.0.1:8793", "localhost:8793", "my-laptop.example.ts.net:8444"] {
+            let res = serve_call(files, state, http.TestReq.get("/api/state").host(host))
+            std.test.assert_eq("allowed host ${host}", res.status, 200u16)
+        }
+    }
+}
+
+test "a foreign host is refused on every path" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        for host in ["evil.test", "127.0.0.1.evil.test", "x.ts.net.evil.com", "ts.net", "localhost.evil.test"] {
+            for path in ["/", "/api/state", "/style.css"] {
+                let res = serve_call(files, state, http.TestReq.get(path).host(host))
+                std.test.assert_eq("${host} ${path}", res.status, 403u16)
+            }
+        }
+    }
+}
+
+test "an unknown path is 404" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        assert serve_call(files, state, http.TestReq.get("/nope")).status == 404u16
+        assert serve_call(files, state, http.TestReq.get("/api/state/extra")).status == 404u16
+        assert serve_call(files, state, http.TestReq.get("/demo.json")).status == 404u16
+    }
+}
+
+test "a POST is 405" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        for path in ["/", "/api/state", "/style.css"] {
+            let res = serve_call(files, state, http.TestReq.post(path))
+            std.test.assert_eq("POST ${path}", res.status, 405u16)
+            assert (res.header("allow") ?? "").contains("GET")
+        }
+    }
+}
+
+test "the page answers with html and the security headers" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        let res = serve_call(files, state, http.TestReq.get("/"))
+        assert res.status == 200u16
+        assert (res.content_type() ?? "") == "text/html; charset=utf-8"
+        assert (res.header("x-content-type-options") ?? "") == "nosniff"
+        let csp = res.header("content-security-policy") ?? ""
+        assert csp.contains("default-src 'self'")
+        assert csp.contains("script-src 'self' 'wasm-unsafe-eval'")
+        assert csp.contains("frame-ancestors 'none'")
+        assert res.body_text()?.contains("burn")
+    }
+}
+
+test "the api state is no-store and never a page type" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        let res = serve_call(files, state, http.TestReq.get("/api/state"))
+        assert res.status == 200u16
+        assert (res.content_type() ?? "") == "application/json; charset=utf-8"
+        assert (res.header("cache-control") ?? "") == "no-store"
+        assert (res.header("x-content-type-options") ?? "") == "nosniff"
+        assert res.body_text()?.contains("\"schema\":1")
+        let head = serve_call(files, state, http.TestReq.head("/api/state"))
+        assert head.status == 200u16
+        assert head.body.len() == 0u64
+    }
+}
+
+test "assets keep their mime types and a missing one is 404" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        let state = serve_write(files)?
+        write_atomic(std.path.join(files, "surface.wasm"), "wasm")?
+        write_atomic(std.path.join(files, "inter-latin.woff2"), "font")?
+        assert (serve_call(files, state, http.TestReq.get("/style.css")).content_type() ?? "") == "text/css; charset=utf-8"
+        assert (serve_call(files, state, http.TestReq.get("/surface.wasm")).content_type() ?? "") == "application/wasm"
+        assert (serve_call(files, state, http.TestReq.get("/inter-latin.woff2")).content_type() ?? "") == "font/woff2"
+        std.sys.Fs.remove(std.path.join(files, "style.css"))?
+        assert serve_call(files, state, http.TestReq.get("/style.css")).status == 404u16
+    }
+}
+
+test "a state file that cannot be read is 503" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let files = d.path()
+        write_atomic(std.path.join(files, "index.html"), "<title>burn</title>")?
+        let absent = std.path.join(files, "absent.json")
+        let res = serve_call(files, absent, http.TestReq.get("/api/state"))
+        assert res.status == 503u16
+        let corrupt = std.path.join(files, "corrupt.json")
+        write_atomic(corrupt, "not json")?
+        assert serve_call(files, corrupt, http.TestReq.get("/api/state")).status == 503u16
+    }
+}
+
+test "web flags conflict and ports parse" {
+    assert serve_rejected(["--serve", "--web-json"]) == "--serve and --web-json cannot be combined"
+    assert serve_rejected(["--serve", "--json"]) == "--web-json and --serve only apply to the dashboard"
+    assert serve_rejected(["--web-json", "--quiet"]) == "--web-json and --serve only apply to the dashboard"
+    assert serve_rejected(["--serve", "--watch"]) == "--watch cannot be combined with --web-json or --serve"
+    assert serve_rejected(["--web-json", "--watch"]) == "--watch cannot be combined with --web-json or --serve"
+    assert serve_rejected(["--serve", "--once"]) == "--once cannot be combined with --serve"
+    assert serve_rejected(["--serve", "--at", "2026-01-01T00:00:00"]) == "--at cannot be combined with --serve"
+    assert serve_rejected(["--serve=abc"]) == "argument --serve: must be a port number"
+    assert serve_rejected(["--serve=0"]) == "argument --serve: must be a port from 1 to 65535"
+    assert (parse(["--serve"])?.serve ?? 0u16) == 8793u16
+    assert (parse(["--serve", "9000"])?.serve ?? 0u16) == 9000u16
+    assert (parse(["--serve=8793"])?.serve ?? 0u16) == 8793u16
+    let web_args = parse(["--web-json"])?
+    assert web_args.web_json
+    let serve_args = parse(["--serve"])?
+    assert !serve_args.web_json
+    assert usage().contains("--serve") && usage().contains("--web-json")
+    assert help().contains("--serve") && help().contains("--web-json")
+}

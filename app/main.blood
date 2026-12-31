@@ -2,7 +2,7 @@
 namespace burn
 
 priv fn auto_watch(a: Args, tty: bool) -> bool {
-    tty && a.is_dashboard() && !a.once && a.at is .None
+    tty && a.is_dashboard() && !a.once && a.at is .None && !a.web_json && a.serve is .None
 }
 
 /// Interpret wall time in Toronto, choosing the earlier instant during a fold.
@@ -53,7 +53,7 @@ priv fn output(a: Args, state: burncore.State, quota: std.json.Value, color: boo
     dashboard(a, state, color, width, mut widths)
 }
 
-pub fn main() -> u8 needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
     let argv = std.os.args()
     for flag in argv {
         if flag == "--help" || flag == "-h" { std.sys.Stdio.write_out(help())?; return 0 }
@@ -76,6 +76,7 @@ pub fn main() -> u8 needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std
     let color = tty && !a.plain && std.sys.Env.var("NO_COLOR") is .None
     let save = a.at is .None
     if save { std.sys.Fs.make_dir_all(paths.state_dir)? }
+    if a.serve is .Some(port) { return web_serve(paths, tz, setting, port)? }
     if auto_watch(a, tty) || a.watch is .Some(_) {
         let seconds = a.watch ?? DEFAULT_WATCH_SECONDS
         let interval = (std.num.min(std.num.max(seconds, 0.2), 86400.0) * 1e9).to_u64()
@@ -94,6 +95,11 @@ pub fn main() -> u8 needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std
     let cache = open_cache(paths)
     let state = read_state(paths, tz, now, quota, save, setting, mut cache)?
     if save { cache.save(paths, (now * 1000.0).to_i64(), true)? }
+    if a.web_json {
+        let doc = web_document(paths, state, cache.rows, tz, now)
+        std.sys.Stdio.write_out("${std.json.encode(doc)}\n")?
+        return 0
+    }
     if a.quiet { return 0 }
     let (width, _) = terminal_size()
     match try output(a, state, quota, color, width) {

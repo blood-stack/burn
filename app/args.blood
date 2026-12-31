@@ -2,6 +2,7 @@
 namespace burn
 
 pub const DEFAULT_WATCH_SECONDS: f64 = 1.0
+pub const DEFAULT_SERVE_PORT: u16 = 8793u16
 
 pub struct Args {
     json: bool = false,
@@ -19,6 +20,8 @@ pub struct Args {
     mobile: bool = false,
     wide: bool = false,
     at: Option<str> = .None,
+    web_json: bool = false,
+    serve: Option<u16> = .None,
 }
 
 pub fn Args.is_dashboard(a: Args) -> bool {
@@ -39,6 +42,16 @@ priv fn watch_seconds(value: str) -> f64 fails { burncore.BurnError } {
     seconds
 }
 
+/// A port for `--serve`: 1 through 65535.
+priv fn serve_port(value: str) -> u16 fails { burncore.BurnError } {
+    let text = value.trim()
+    let port = std.num.parse_u64(text) ?? fail burncore.BurnError { text: "argument --serve: must be a port number" }
+    if port < 1u64 || port > 65535u64 {
+        fail burncore.BurnError { text: "argument --serve: must be a port from 1 to 65535" }
+    }
+    port.to_u16()
+}
+
 /// Exact flag names only. A negative number after --watch is a value.
 pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } {
     let a = Args {}
@@ -49,7 +62,7 @@ pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } {
         let eq = token.find("=") ?? token.len
         let flag = token[..eq].clone()
         let value: Option<str> = if eq < token.len { .Some(token[eq+1..].clone()) } else { .None }
-        if flag == "--watch" || flag == "--at" || flag == "--model" || flag == "--command" || flag == "--for" {
+        if flag == "--watch" || flag == "--at" || flag == "--model" || flag == "--command" || flag == "--for" || flag == "--serve" {
             if value is .None && i < argv.len {
                 let next = argv[i].clone()
                 if !next.starts_with("-") || (try std.num.parse_f64(next)) is .Ok(_) {
@@ -59,6 +72,10 @@ pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } {
             }
             if flag == "--watch" {
                 a.watch = .Some(if value is .Some(v) { watch_seconds(v)? } else { DEFAULT_WATCH_SECONDS })
+                continue
+            }
+            if flag == "--serve" {
+                a.serve = .Some(if value is .Some(v) { serve_port(v)? } else { DEFAULT_SERVE_PORT })
                 continue
             }
             if value is .None { fail burncore.BurnError { text: "argument $flag: expected one argument" } }
@@ -82,6 +99,7 @@ pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } {
             "--plain" => a.plain = true
             "--mobile" => a.mobile = true
             "--wide" => a.wide = true
+            "--web-json" => a.web_json = true
             _ => fail burncore.BurnError { text: "unrecognized arguments: $flag" }
         }
         if value is .Some(v) { fail burncore.BurnError { text: "argument $flag: ignored explicit argument '$v'" } }
@@ -89,13 +107,18 @@ pub fn parse(argv: [str]) -> Args fails { burncore.BurnError } {
     if a.watch is .Some(_) && a.once { fail burncore.BurnError { text: "--watch and --once cannot be combined" } }
     if a.mobile && a.wide { fail burncore.BurnError { text: "--mobile and --wide cannot be combined" } }
     if a.watch is .Some(_) && !a.is_dashboard() { fail burncore.BurnError { text: "--watch only applies to the dashboard" } }
+    if a.serve is .Some(_) && a.web_json { fail burncore.BurnError { text: "--serve and --web-json cannot be combined" } }
+    if (a.serve is .Some(_) || a.web_json) && !a.is_dashboard() { fail burncore.BurnError { text: "--web-json and --serve only apply to the dashboard" } }
+    if a.watch is .Some(_) && (a.serve is .Some(_) || a.web_json) { fail burncore.BurnError { text: "--watch cannot be combined with --web-json or --serve" } }
+    if a.serve is .Some(_) && a.once { fail burncore.BurnError { text: "--once cannot be combined with --serve" } }
+    if a.serve is .Some(_) && a.at is .Some(_) { fail burncore.BurnError { text: "--at cannot be combined with --serve" } }
     a
 }
 
 pub fn usage() -> str {
-    "usage: burn [-h] [--version] [--json] [--quiet] [--model-bench] [--context] [--for HARNESS] [--model ROLE] [--command ROLE] [--watch [SECONDS]] [--once] [--details] [--debug] [--plain] [--mobile] [--wide] [--at AT]"
+    "usage: burn [-h] [--version] [--json] [--quiet] [--model-bench] [--context] [--for HARNESS] [--model ROLE] [--command ROLE] [--watch [SECONDS]] [--once] [--details] [--debug] [--plain] [--mobile] [--wide] [--at AT] [--web-json] [--serve [PORT]]"
 }
 
 pub fn help() -> str {
-    "🔥 burn · AI quota and pacing\n${usage()}\n\n  --watch [SECONDS]   Refresh the dashboard (default 1s on a terminal). Ctrl-C exits.\n  --once              Print one reading.\n  --mobile | --wide   Force cards or the full table.\n  --plain             Use ASCII without color.\n  --details           Show all windows and reset times.\n  --debug             Include paid model diagnostics.\n  --json | --context  Print state or routing advice.\n  --quiet             Refresh state without printing.\n  --for HARNESS       opencode, claude, codex, firstmate, fish or generic\n  --model ROLE        Print the model for editor, planning, vision, overflow or primary_swarm.\n  --command ROLE      Print the launch command for a role.\n  --model-bench       Compare model costs (alias --kimi-bench).\n  --at AT             Use Toronto wall time without saving state.\n"
+    "🔥 burn · AI quota and pacing\n${usage()}\n\n  --watch [SECONDS]   Refresh the dashboard (default 1s on a terminal). Ctrl-C exits.\n  --once              Print one reading.\n  --mobile | --wide   Force cards or the full table.\n  --plain             Use ASCII without color.\n  --details           Show all windows and reset times.\n  --debug             Include paid model diagnostics.\n  --json | --context  Print state or routing advice.\n  --quiet             Refresh state without printing.\n  --for HARNESS       opencode, claude, codex, firstmate, fish or generic\n  --model ROLE        Print the model for editor, planning, vision, overflow or primary_swarm.\n  --command ROLE      Print the launch command for a role.\n  --model-bench       Compare model costs (alias --kimi-bench).\n  --at AT             Use Toronto wall time without saving state.\n  --web-json          Print one web dashboard state as JSON.\n  --serve [PORT]      Serve the web dashboard on 127.0.0.1 (default 8793).\n"
 }

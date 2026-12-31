@@ -61,6 +61,30 @@ with tempfile.TemporaryDirectory() as tmp:
                                                run.stdout.splitlines(True), n=0))[:500])
     assert not failures, failures
 
+    # The browser document, and the flags that start it, on the same recorded tree.
+    web_home = tree / "cli" / "web"
+    (web_home / "state").mkdir(parents=True)
+    (web_home / "codex").mkdir()
+    (web_home / "codex/config.toml").write_text('model = "gpt-5.5-codex"\n')
+    (web_home / "quota.json").write_text(json.dumps(quota))
+    web_env = {k: v.replace("<root>", str(web_home)) for k, v in cases["json"]["env"].items()}
+    web_env.update(BURN_STATE_DIR=str(web_home / "state"), BURN_QUOTA_FILE=str(web_home / "quota.json"),
+                   PATH="/nonexistent")
+    at = cases["json"]["argv"][:2]
+    web = subprocess.run([binary, "--web-json", *at], cwd=tree, env=web_env, timeout=20,
+                         capture_output=True, text=True)
+    assert web.returncode == 0, web.stderr
+    doc = json.loads(web.stdout)
+    assert doc["schema"] == 1 and doc["demo"] is False, doc.get("schema")
+    assert doc["lanes"] and [r["id"] for r in doc["ranges"]] == ["24h", "7d", "30d"]
+    assert any(v > 0 for r in doc["ranges"] for s in r["series"] for v in s["tokens"]), "usage series"
+    assert "accountKeys" not in web.stdout and "@" not in web.stdout, "private data"
+    assert list((web_home / "state").iterdir()) == [], "--at must write nothing"
+    for argv in (["--web-json", "--json"], ["--serve", "--web-json"], ["--serve", "--json"],
+                 ["--serve", "--watch"], ["--serve", *at], ["--serve=0"]):
+        bad = subprocess.run([binary, *argv], cwd=tree, env=web_env, capture_output=True, text=True)
+        assert bad.returncode == 2, (argv, bad.returncode)
+
     # A cached launch must paint the table first, even if the first read is slow.
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (30, 130))

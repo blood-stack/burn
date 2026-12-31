@@ -4,6 +4,8 @@ namespace burn
 priv struct LiveConfig {
     paths: Paths, tz: time.TimeZone, setting: str, interval: u64,
     fixed: Option<f64>,
+    /// Serve mode also writes the browser document after each reading.
+    web: bool = false,
 }
 
 priv enum Update { Loading, Reading(burncore.State), Failed(str) }
@@ -56,7 +58,15 @@ priv fn refresh_loop(move job: RefreshJob) needs { std.sys.Fs, std.sys.Clock, st
             continue
         }
         match try read_state(paths, cfg.tz, now, quota, save, cfg.setting, mut cache) {
-            .Ok(state) => { let _ = job.updates.try_send(.Reading(state)) }
+            .Ok(state) => {
+                let _ = job.updates.try_send(.Reading(state.clone()))
+                if cfg.web {
+                    let doc = web_document(paths, state, cache.rows, cfg.tz, now)
+                    if (try write_atomic(web_path(paths), std.json.encode(doc))) is .Err(e) {
+                        let _ = job.updates.try_send(.Failed("web state write failed: ${e.kind}"))
+                    }
+                }
+            }
             .Err(e) => { let _ = job.updates.try_send(.Failed("state refresh failed: ${e.kind}")) }
         }
         if save {
