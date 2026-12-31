@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Done-check for the browser dashboard. Type-checks first, then lints, tests and builds at the same time.
+set -uo pipefail
+usage() { echo 'usage: web/scripts/check   (exit 0 only on PASS)'; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; '') ;; *) usage >&2; exit 2 ;; esac
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC="${BLOOD_CC:-$PWD/../scripts/cc}"
+scripts/vendor || { echo 'FAIL web: vendor'; exit 1; }
+blood check || { echo 'FAIL web: blood check'; exit 1; }
+logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+blood lint app >"$logs/lint" 2>&1 & lint=$!
+timeout 300 blood test app >"$logs/test" 2>&1 & test=$!
+scripts/build >"$logs/build" 2>&1 & build=$!
+bad=0
+wait $lint || { bad=1; echo 'FAIL web: lint'; tail -40 "$logs/lint"; }
+wait $test || { bad=1; echo 'FAIL web: test'; tail -60 "$logs/test"; }
+wait $build || { bad=1; echo 'FAIL web: build'; tail -40 "$logs/build"; }
+grep -q 'passed=[1-9]' "$logs/test" || { bad=1; echo 'FAIL web: no test ran'; tail "$logs/test"; }
+[ $bad -eq 0 ] || exit 1
+grep -o 'passed=[0-9]*' "$logs/test" | tail -1; tail -1 "$logs/build"
+echo 'PASS web'

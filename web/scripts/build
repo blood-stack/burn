@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Compile the dashboard to WebAssembly and stage it with PoraUI's browser runtime in web/dist/.
+set -euo pipefail
+usage() { echo 'usage: web/scripts/build   (writes git-ignored web/dist/)'; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; '') ;; *) usage >&2; exit 2 ;; esac
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_TOOLCHAIN=0.0.28 BLOOD_WASM_LD="${BLOOD_WASM_LD:-wasm-ld-19}"
+export BLOOD_CC="${BLOOD_CC:-$PWD/../scripts/cc}"
+scripts/vendor
+stage=$(mktemp -d .stage.XXXXXX); trap 'rm -rf "$stage"' EXIT
+blood --frozen build burnweb --release --target wasm32-unknown-unknown --emit cdylib -o "$stage/surface.wasm" >&2
+python3 scripts/stage.py "$stage"
+rm -rf dist; mv "$stage" dist; trap - EXIT
+chmod 755 dist
+echo "built web/dist $(stat -c %s dist/surface.wasm) wasm bytes"

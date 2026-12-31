@@ -7,3 +7,8 @@
 /burn
 /build/
 __pycache__/
+/web/.ref/
+/web/.ref.new/
+/web/.blood/
+/web/dist/
+/web/.stage.*/

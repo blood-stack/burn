@@ -1,0 +1,5 @@
+/// The browser dashboard. A separate workspace, because PoraUI needs a newer Blood than the CLI's 0.0.25.
+Workspace {
+    toolchain: "0.0.28"
+    members: ["app"]
+}

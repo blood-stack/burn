@@ -1,0 +1,14 @@
+namespace burnweb
+
+test "the shared fixture decodes and encodes unchanged" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/state.json")?
+        let doc = std.json.decode<WebState>(text)?
+        assert doc.schema == 1 && doc.lanes.len() == 7 && doc.ranges.len() == 3
+        for range in doc.ranges {
+            for s in range.series { assert s.tokens.len() == range.labels.len() && s.cost_usd.len() == range.labels.len() }
+            for q in range.quota { assert q.left_pct.len() == range.labels.len() }
+        }
+        assert std.json.Value.parse(std.json.encode(doc))? == std.json.Value.parse(text)?
+    }
+}

@@ -223,7 +223,8 @@ New done-checks cannot run until their files exist, so they are **unverified** t
 - `index.html` has the title, description, canonical URL, OG and Twitter tags, `theme-color`, and `role="status"`
   and `role="alert"` regions. `burn.js` implements the bridge above.
 - `web/tests/host.mjs` (Node, no new dependency): polling, hidden-tab pause, offline then recovery, stale after 90 s,
-  copy success and failure, demo never calls `/api/state`.
+  copy success and failure, demo never calls `/api/state`,
+  and GPU loss before and after the first reading (the alert shows; no call reaches a closed surface).
 - Done: `node --test web/tests/host.mjs` reports 0 failures. Commit: `feat(web): connect live and demo data`
 
 ### `bskills-poraui`
@@ -323,3 +324,11 @@ finishes `web-view`.
   `quota-history.json` and `web.json` can stay; older Burn versions ignore them.
 
 Skipped: launching agents from the browser, a login, a background service, a light theme, and moving the CLI to 0.0.28.
+
+## Progress
+
+- [x] `setup`: `b7b3319`
+- [x] `web-gate`: `PASS web`, 1,052,943 Wasm bytes. Chrome draws the bars with WebGPU (NVIDIA, visible window) and
+  Canvas 2D. Root tests on 0.0.25: core 88, app 76, golden 4, all passing. Headless Chrome here cannot capture
+  WebGPU, so WebGPU pixel checks need a visible window. See `docs/postmortem/2026-12-31-web-gate-blank-page.md`.
+- [ ] `web-state`, `web-view`, `bskills-poraui`, `quota-history`, `web-serve`, `web-host`, `web-ship`

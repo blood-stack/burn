@@ -1,0 +1,71 @@
+/// The document `burn --web-json` prints. Field for field the same as `core/web.blood`; both test
+/// suites decode `web/fixtures/state.json`.
+namespace burnweb
+
+/// One limit window, with the same cell text as the terminal table.
+@derive(std.Json)
+pub struct WebWindow {
+    id: str,
+    label: str,
+    left: str,
+    left_pct: f64,
+    resets: str,
+    pace: str,
+    burn: str,
+    burn_multiple: Option<f64>,
+}
+
+/// One subscription lane.
+@derive(std.Json)
+pub struct WebLane {
+    /// Provider id, stable across readings.
+    key: str,
+    name: str,
+    best: str,
+    use_now: str,
+    status: str,
+    /// `ok`, `warn` or `bad`.
+    tone: str,
+    throttled: bool,
+    command: str,
+    /// Why usage is missing or partial; empty when it is complete.
+    usage_note: str,
+    windows: Vec<WebWindow>,
+}
+
+/// One lane's usage, one value per bucket.
+@derive(std.Json)
+pub struct WebSeries {
+    lane: str,
+    tokens: Vec<i64>,
+    cost_usd: Vec<f64>,
+}
+
+/// Quota left in one window, one value per bucket; absent when nothing was recorded.
+@derive(std.Json)
+pub struct WebQuotaLine {
+    lane: str,
+    window: str,
+    label: str,
+    left_pct: Vec<Option<f64>>,
+}
+
+/// One time range: `24h`, `7d` or `30d`.
+@derive(std.Json)
+pub struct WebRange {
+    id: str,
+    labels: Vec<str>,
+    series: Vec<WebSeries>,
+    quota: Vec<WebQuotaLine>,
+}
+
+/// Everything the browser may see. It carries no account data and no paths.
+@derive(std.Json)
+pub struct WebState {
+    schema: i64,
+    demo: bool,
+    generated_ts: f64,
+    updated: str,
+    lanes: Vec<WebLane>,
+    ranges: Vec<WebRange>,
+}

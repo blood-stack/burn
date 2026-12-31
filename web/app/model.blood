@@ -1,0 +1,56 @@
+/// The dashboard's state and messages.
+namespace burnweb
+
+priv enum Msg {
+    State { doc: WebState }
+    Offline
+    Stale
+    Copied
+    CopyFailed
+    Usage { event: poraui.ChartEvent }
+}
+
+priv struct Model {
+    theme: poraui.theme.Theme
+    doc: Option<WebState> = .None
+    /// Command text waiting for the page to put on the clipboard.
+    copy: Option<str> = .None
+    usage: poraui.ChartData
+    usage_state: poraui.ChartState
+}
+
+/// The house palette over PoraUI's dark theme. See bskills blood-ux tokens.md.
+priv fn house_theme() -> poraui.theme.Theme {
+    poraui.theme.ThemeDocument {
+        appearance: .Dark, preset: .BloodRed
+        background: .Some(poraui.core.rgba32(0x0a0a0affu32))
+        surface: .Some(poraui.core.rgba32(0x131211ffu32))
+        border: .Some(poraui.core.rgba32(0x343230ffu32))
+        foreground: .Some(poraui.core.rgba32(0xf4f2eeffu32))
+        muted: .Some(poraui.core.rgba32(0xa8a5a0ffu32))
+        accent: .Some(poraui.core.rgba32(0xea2a43ffu32))
+    }.resolve()
+}
+
+priv fn usage_data(range: WebRange) -> poraui.ChartData {
+    let series = [poraui.ChartSeries { label: s.lane.clone(), values: [n.to_f64() for n in s.tokens] } for s in range.series]
+    poraui.ChartData.new(range.labels.clone(), move series, .Compact)
+}
+
+priv fn new_model() -> Model {
+    Model { theme: house_theme(), usage: poraui.ChartData.new([], [], .Compact), usage_state: poraui.ChartState.new() }
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Model, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .State { doc } => {
+                if doc.ranges.len() > 0 { s.usage = usage_data(doc.ranges[0]) }
+                s.doc = .Some(doc.clone())
+            }
+            .Usage { event } => s.usage_state.apply(event)
+            _ => {}
+        }
+    }
+}

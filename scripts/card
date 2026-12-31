@@ -42,6 +42,7 @@ if [ ! -d "$tree/pkg" ] && [ -d "$root/pkg" ] && [ "$(cat "$root/pkg/.version" 2
   cp -a "$root/pkg" "$tree/pkg"
   [ -d "$tree/.ref" ] || cp -a "$root/.ref" "$tree/.ref"
 fi
+if [ ! -d "$tree/web/.ref" ] && [ -d "$root/web/.ref" ] && [ -d "$tree/web" ]; then cp -a "$root/web/.ref" "$tree/web/.ref"; fi
 "$tree/scripts/vendor"
 if [ "$onlytree" -eq 1 ]; then echo "$root/$tree"; exit 0; fi
 

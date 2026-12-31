@@ -1,0 +1,19 @@
+/// Everything the dashboard draws.
+namespace burnweb
+
+priv fn draw(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    poraui.page(mut v, "page", t) { mut v =>
+        v.col("body", ui.Box { w: .Fixed(std.f32.min(v.width() - 32.0, 900.0)), gap: 16.0 }) { mut v =>
+            if s.doc is .Some(doc) && doc.lanes.len() > 0 && doc.lanes[0].windows.len() > 0 {
+                let lane = doc.lanes[0]
+                poraui.heading(mut v, "name", lane.name, t, .H2)
+                poraui.meter(mut v, "left", "Quota left", lane.windows[0].left_pct.to_f32(), t, poraui.Progress {})
+                let spec = poraui.Chart { stretch: true, stack: .Sum }
+                poraui.bar_chart(mut v, "usage", "Tokens", s.usage, s.usage_state, t, spec) { event => Msg.Usage { event } }
+            } else {
+                poraui.text(mut v, "wait", "Loading", t, poraui.Text {})
+            }
+        }
+    }
+}

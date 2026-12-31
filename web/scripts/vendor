@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Fetch the pinned PoraUI and Blood browser sources into git-ignored web/.ref/. No-op when current.
+set -euo pipefail
+usage() { echo 'usage: web/scripts/vendor   (network only when web/.ref is missing or stale)'; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; '') ;; *) usage >&2; exit 2 ;; esac
+cd "$(dirname "$0")/.."
+pora=4fb221b48191dc69ff61a87c824db82a01c0e844 blood=v0.0.28
+[ "$(cat .ref/.version 2>/dev/null)" = "$pora $blood" ] && exit 0
+rm -rf .ref.new; mkdir .ref.new
+git clone -q --depth 1 -b v0.4.0 https://github.com/Porabuild/PoraUI.git .ref.new/poraui
+[ "$(git -C .ref.new/poraui rev-parse HEAD)" = "$pora" ] || { echo "error: PoraUI v0.4.0 is not $pora" >&2; exit 1; }
+git clone -q --depth 1 --filter=blob:none --sparse -b "$blood" https://github.com/anomalyco/blood.git .ref.new/blood
+git -C .ref.new/blood sparse-checkout set pkg/ui docs/guide
+echo "$pora $blood" > .ref.new/.version
+rm -rf .ref; mv .ref.new .ref
