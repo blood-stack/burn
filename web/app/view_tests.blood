@@ -399,3 +399,11 @@ test "the table meter sits under the window it measures" {
         assert meter.y + meter.h <= second.y + 0.5
     }
 }
+
+test "a lane with no price is left out of the cost graph" {
+    provide { std.sys.Host } {
+        let doc = fixture()?
+        let data = usage_data(doc, doc.ranges[0].clone(), .Cost, "zai", house_theme())
+        assert data.series() == 0
+    }
+}

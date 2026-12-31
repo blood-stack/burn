@@ -341,6 +341,14 @@ priv fn WebAcc.new(lane: str, n: u64) -> WebAcc {
     WebAcc { lane: lane.clone(), tokens, cost }
 }
 
+/// The recorded cost, or the flash price the quota maths uses for the two lanes that record none.
+priv fn web_row_cost(model: str, row: UsageRow) -> f64 {
+    if row.cost <= 0.0 && (std.text.starts_with(model, "opendesign/") || model == GO_FLASH) {
+        return token_cost(row.tokens, DEEPSEEK_FLASH_RATES)
+    }
+    row.cost
+}
+
 /// Usage series for one range: every sourced lane, in lane order, one value per bucket.
 priv fn web_series(lanes: [WebLane], rows: UsageRows, model_lanes: [Option<str>], claude: [Event], sources: Map<str, bool>, boundaries: [i64]) -> Vec<WebSeries> {
     let n: u64 = boundaries.len() - 1u64
@@ -357,7 +365,7 @@ priv fn web_series(lanes: [WebLane], rows: UsageRows, model_lanes: [Option<str>]
         let .Some(at) = index.lookup_str(key) else { continue }
         let .Some(b) = web_bucket_of(boundaries, floor_div(row.created_ms, 1000i64)) else { continue }
         accs[at].tokens[b] = accs[at].tokens[b] + total_tokens(row.tokens)
-        accs[at].cost[b] = accs[at].cost[b] + row.cost
+        accs[at].cost[b] = accs[at].cost[b] + web_row_cost(rows.models[row.model.to_u64()], row)
     }
     match index.lookup_str("claude") {
         .Some(at) => {

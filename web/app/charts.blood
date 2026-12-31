@@ -35,9 +35,14 @@ priv fn lane_slot(lanes: [WebLane], key: str) -> u64 {
     at
 }
 
-/// Whether a lane recorded any tokens. Claude records cost only, so its zeros are not usage.
-priv fn has_tokens(s: WebSeries) -> bool {
-    for n in s.tokens { if n > 0 { return true } }
+/// Whether a lane has any value in this unit. Claude has no tokens and z.ai has no price, so
+/// their zeros are missing data, not usage.
+priv fn has_usage(s: WebSeries, unit: Unit) -> bool {
+    if unit == .Cost {
+        for c in s.cost_usd { if c > 0.0 { return true } }
+    } else {
+        for n in s.tokens { if n > 0 { return true } }
+    }
     false
 }
 
@@ -49,7 +54,7 @@ priv fn usage_data(doc: WebState, range: WebRange, unit: Unit, lane: str, t: por
     let series: Vec<poraui.ChartSeries> = []
     for s in range.series {
         if !lane.is_empty() && s.lane != lane { continue }
-        if unit == .Tokens && !has_tokens(s) { continue }
+        if !has_usage(s, unit) { continue }
         let slot = lane_slot(doc.lanes.view_of(), s.lane)
         let values = if unit == .Cost { s.cost_usd.clone() } else { [n.to_f64() for n in s.tokens] }
         let label = if slot < doc.lanes.len() { doc.lanes[slot].name.clone() } else { s.lane.clone() }

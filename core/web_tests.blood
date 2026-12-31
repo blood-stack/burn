@@ -586,3 +586,23 @@ test "a lane with no local usage source has no series" {
         std.test.assert_eq_str("updated local clock", doc.updated, "14:00:00")
     }
 }
+
+test "unpriced flash rows cost what the quota maths says" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = w_state(cases, "rolling-throttled")?
+        let at = ((state.generated_ts - 60.0) * 1000.0).to_i64()
+        let rows = UsageRows.new()
+        assert w_push(mut rows, "od", at, w_msg("opendesign", "deepseek-v4.1-flash-eco", 1000000i64, 0.0))
+        assert w_push(mut rows, "go", at, w_msg("opencode-go", "deepseek-v4.1-flash", 1000000i64, 0.0))
+        assert w_push(mut rows, "zai", at, w_msg("zai-coding-plan", "glm-5.4", 1000000i64, 0.0))
+        let events: Vec<Event> = []
+        let samples: Vec<QuotaSample> = []
+        let doc = web_state(state, rows, events, samples, tz)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "opendesign")), 0.6)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "opencode-go")), 0.6)
+        // Burn has no price for this plan, and must not make one up.
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "zai")), 0.0)
+    }
+}
