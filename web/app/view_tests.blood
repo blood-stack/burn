@@ -97,8 +97,8 @@ test "a unit switch changes the values and the cost title, keeping the selection
         let s = model(fixture()?)
         let cmds = ui.Cmds.new<Msg>()
         push(mut s, Msg.Select { key: "claude" }, mut cmds)
-        assert s.usage.series() == 1 && s.usage.name(0) == "claude"
-        assert s.usage.value(0, 0) == 0.0
+        // Claude has no token counts, so the graph is empty rather than a row of zeros.
+        assert s.usage.series() == 0
         let cmds = ui.Cmds.new<Msg>()
         push(mut s, Msg.Unit { unit: Unit.Cost }, mut cmds)
         let cost = s.usage.value(0, 0)
@@ -367,4 +367,35 @@ test "the detail reports the last recorded sample, not the first or an invented 
     if got is .Some(last) { assert last == 40.0 } else { assert false }
     let blank = WebQuotaLine { lane: "zai", window: "five_hour", label: "z.ai 5h", left_pct: [Option<f64>.None, .None] }
     assert last_sample(blank) is .None
+}
+
+test "one lane's quota windows get different colours" {
+    provide { std.sys.Host } {
+        // One lane open: windows differ. Every lane shown: windows share the lane's colour.
+        assert quota_slot("zai", 2u64, 0u64) != quota_slot("zai", 2u64, 1u64)
+        assert quota_slot("", 2u64, 0u64) == quota_slot("", 2u64, 1u64)
+    }
+}
+
+test "a phone keeps the title on one line and gives every window its own line" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 390.0, 1400.0)
+        let .Some(title) = h.find("page/body/content/head/title") else { assert false }
+        assert title.h <= 60.0
+        let .Some(first) = h.find("page/body/content/board/lanes/opencode-go/card/meta/cell-0") else { assert false }
+        let .Some(last) = h.find("page/body/content/board/lanes/opencode-go/card/meta/cell-2") else { assert false }
+        let .Some(card) = h.find("page/body/content/board/lanes/opencode-go/card") else { assert false }
+        assert last.y >= first.y + 2.0 * first.h - 0.5
+        assert last.w >= card.w - 21.0
+        assert last.y + last.h <= card.y + card.h + 0.5
+    }
+}
+
+test "the table meter sits under the window it measures" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1400.0)
+        let .Some(meter) = h.find("page/body/content/board/lanes/zai/cells/#3/meter") else { assert false }
+        let .Some(second) = h.find("page/body/content/board/lanes/zai/cells/#3/left-1") else { assert false }
+        assert meter.y + meter.h <= second.y + 0.5
+    }
 }

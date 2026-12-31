@@ -35,11 +35,21 @@ priv fn lane_slot(lanes: [WebLane], key: str) -> u64 {
     at
 }
 
+/// Whether a lane recorded any tokens. Claude records cost only, so its zeros are not usage.
+priv fn has_tokens(s: WebSeries) -> bool {
+    for n in s.tokens { if n > 0 { return true } }
+    false
+}
+
+/// Palette slot of one quota line: the lane's colour, or one per window once a lane is open.
+priv fn quota_slot(open: str, slot: u64, shown: u64) -> u64 { if open.is_empty() { slot } else { slot + shown } }
+
 /// Stacked usage per lane: tokens, or the estimated cost, one value per bucket.
 priv fn usage_data(doc: WebState, range: WebRange, unit: Unit, lane: str, t: poraui.theme.Theme) -> poraui.ChartData {
     let series: Vec<poraui.ChartSeries> = []
     for s in range.series {
         if !lane.is_empty() && s.lane != lane { continue }
+        if unit == .Tokens && !has_tokens(s) { continue }
         let slot = lane_slot(doc.lanes.view_of(), s.lane)
         let values = if unit == .Cost { s.cost_usd.clone() } else { [n.to_f64() for n in s.tokens] }
         series.push(poraui.ChartSeries { label: s.lane.clone(), values: move values, color: .Some(t.chart(slot)) })
@@ -60,7 +70,7 @@ priv fn quota_data(doc: WebState, range: WebRange, lane: str, t: poraui.theme.Th
                 .None => values.push(std.f64.NAN)
             }
         }
-        let slot = lane_slot(doc.lanes.view_of(), line.lane)
+        let slot = quota_slot(lane, lane_slot(doc.lanes.view_of(), line.lane), series.len())
         series.push(poraui.ChartSeries { label: line.label.clone(), values: move values, color: .Some(t.chart(slot)) })
     }
     let data = poraui.ChartData.new(range.labels.clone(), move series, .Decimal)

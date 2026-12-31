@@ -106,13 +106,19 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn header(s: Model, mut v: ui.View<Msg>) {
+priv fn range_tabs(s: Model, mut v: ui.View<Msg>) {
     let t = s.theme
     let items: [poraui.Item; 3] = [
         poraui.Item { key: "24h", label: "24h" }
         poraui.Item { key: "7d", label: "7d" }
         poraui.Item { key: "30d", label: "30d" }
     ]
+    poraui.tabs(mut v, "ranges", items, range_index(s.range), t, poraui.Tabs { size: .Sm }, { n => Msg.Range { id: RANGE_IDS[n.index].clone() } })
+}
+
+priv fn header(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let narrow = v.width() < 600.0
     v.row("head", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
         poraui.heading(mut v, "title", "burn", t, .H1)
         if s.doc is .Some(doc) {
@@ -120,9 +126,12 @@ priv fn header(s: Model, mut v: ui.View<Msg>) {
             if doc.demo { poraui.chip(mut v, "demo", "Demo data", t, poraui.Chip { color: .Accent }) }
         }
         if s.stale { poraui.chip(mut v, "stale", "Stale", t, poraui.Chip { color: .Warning }) }
-        v.spacer("space", .Fill, .Hug)
-        poraui.tabs(mut v, "ranges", items, range_index(s.range), t, poraui.Tabs { size: .Sm }, { n => Msg.Range { id: RANGE_IDS[n.index].clone() } })
+        if !narrow {
+            v.spacer("space", .Fill, .Hug)
+            range_tabs(s, mut v)
+        }
     }
+    if narrow { range_tabs(s, mut v) }
 }
 
 priv fn notices(s: Model, mut v: ui.View<Msg>) {
@@ -223,10 +232,8 @@ priv fn lane_row(s: Model, mut v: ui.View<Msg>, lane: WebLane, widths: [f32; 8])
                 let n = 0u64
                 for win in lane.windows {
                     line_text(mut v, "left-${n}", win.left.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+                    if n == 0u64 { poraui.meter(mut v, "meter", "", fraction(win.left_pct), t, poraui.Progress { width: widths[3] - 8.0, height: 5.0, show_value: false }) }
                     n = n + 1u64
-                }
-                if lane.windows.len() > 0 {
-                    poraui.meter(mut v, "meter", "", fraction(lane.windows[0].left_pct), t, poraui.Progress { width: widths[3] - 8.0, height: 5.0, show_value: false })
                 }
             }
             v.col_ix(4, ui.Box { w: .Fixed(widths[4]) }) { mut v =>
@@ -263,7 +270,7 @@ priv fn lane_card(s: Model, mut v: ui.View<Msg>, lane: WebLane) {
     let key = lane.key.clone()
     let open = s.selected == lane.key
     let rows = std.num.max(1u64, lane.windows.len()).to_f32()
-    let h = rows * 18.0 + 110.0
+    let h = rows * 18.0 + 82.0
     let surface: Option<ui.Color> = if open { .Some(poraui.ink(t.surface)) } else { .None }
     let st = v.style(ui.Style {
         bg: surface
@@ -284,7 +291,7 @@ priv fn lane_card(s: Model, mut v: ui.View<Msg>, lane: WebLane) {
             }
             line_text(mut v, "about", "Best for ${lane.best}, use ${lane.use_now}", t, t.font_xs, true, ui.FACE_REGULAR)
             poraui.meter(mut v, "meter", if lane.windows.len() > 0 { lane.windows[0].left.clone() } else { "" }, if lane.windows.len() > 0 { fraction(lane.windows[0].left_pct) } else { 0.0 }, t, poraui.Progress { width: poraui.available_width(mut v), height: 6.0 })
-            v.row("meta", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 let n = 0u64
                 for win in lane.windows {
                     line_text(mut v, "cell-${n}", "${win.label} · resets ${win.resets} · ${win.pace} · ${win.burn}", t, t.font_xs, true, ui.FACE_REGULAR)
