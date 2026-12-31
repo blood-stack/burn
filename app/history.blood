@@ -54,8 +54,8 @@ pub fn load_history(paths: Paths) -> Vec<burncore.QuotaSample> needs { std.sys.F
     }
 }
 
-/// The recorded percentage of every window the payload names; absent values stay absent.
-priv fn sample_of(quota: std.json.Value, t: f64) -> burncore.QuotaSample {
+/// The percentage left in every window this reading knows; absent values stay absent.
+priv fn sample_of(quota: std.json.Value, state: burncore.State) -> burncore.QuotaSample {
     let w = std.Map.new<str, f64>()
     match quota.get("providers") ?? std.json.Value.Null {
         .List { items } => {
@@ -79,7 +79,12 @@ priv fn sample_of(quota: std.json.Value, t: f64) -> burncore.QuotaSample {
         }
         _ => {}
     }
-    burncore.QuotaSample { t, w }
+    // quota-axi has no opendesign entry; Burn works that lane out from local spend.
+    for lane in state.lanes {
+        if lane.provider != "opendesign" { continue }
+        for window in lane.windows { w.insert("opendesign/${window.id}", window.remaining_pct) }
+    }
+    burncore.QuotaSample { t: state.generated_ts, w }
 }
 
 /// Skips a payload quota-axi generated too long before this reading.
@@ -109,7 +114,7 @@ pub fn record_sample(paths: Paths, state: burncore.State, quota: std.json.Value,
         .Some(samples) => samples
         .None => return
     }
-    samples.push(sample_of(quota, state.generated_ts))
+    samples.push(sample_of(quota, state))
     samples.sort_by(|a: burncore.QuotaSample, b: burncore.QuotaSample| -> std.Ordering { std.Ord.cmp(a.t, b.t) })
     let cutoff = now - RETENTION_S
     let kept: Vec<burncore.QuotaSample> = []

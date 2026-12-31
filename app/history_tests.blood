@@ -137,3 +137,26 @@ test "save_false_writes_no_history" {
         assert (try std.sys.Fs.stat(history_path(p))) is .Err
     }
 }
+
+test "a lane quota-axi does not report is recorded from the state" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let now = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        let state = state_at(now)?
+        let left: Option<f64> = .None
+        let id = ""
+        for lane in state.lanes {
+            if lane.provider == "opendesign" && lane.windows.len() > 0u64 {
+                left = .Some(lane.windows[0].remaining_pct)
+                id = lane.windows[0].id.clone()
+            }
+        }
+        assert left is .Some(_)
+        record_sample(p, state, quota_doc("2026-12-15T18:59:00Z", "80")?, now)?
+        let samples = load_history(p)
+        assert samples[0].w.lookup_str("opendesign/$id") == left
+        assert samples[0].w.get_str("opencode-go/monthly")? == 80.0
+    }
+}
