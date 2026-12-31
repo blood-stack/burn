@@ -51,7 +51,7 @@ priv const WEB_FILES: [WebFile; 19] = [
     WebFile { path: "/PORAUI-LICENSE.txt", name: "PORAUI-LICENSE.txt", mime: "text/plain; charset=utf-8" },
 ]
 
-priv const WEB_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+priv const WEB_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
 
 /// Five seconds in serve mode, so a reading reaches the page as quickly as the terminal.
 priv const SERVE_INTERVAL_NS: u64 = 5_000_000_000u64

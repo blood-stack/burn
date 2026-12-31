@@ -114,7 +114,7 @@ pub fn web_state(state: State, rows: UsageRows, claude: [Event], samples: [Quota
 - Only GET and HEAD. `/api/state` is `no-store`. Static files come from a fixed name-to-MIME table under
   `BURN_WEB_DIR` or `~/.local/share/burn/web`, so no request path reaches the filesystem. Every response has
   `X-Content-Type-Options: nosniff` and
-  `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'`.
+  `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`.
 
 ### Screen
 
