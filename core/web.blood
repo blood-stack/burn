@@ -76,7 +76,386 @@ pub struct QuotaSample {
     w: Map<str, f64>,
 }
 
+priv const WEB_HOUR_SECS: i64 = 3600i64
+priv const WEB_SIX_HOUR_SECS: i64 = 21600i64
+priv const WEB_DAY_SECS: i64 = 86400i64
+priv const WEB_HOUR_BUCKETS: u64 = 24u64
+priv const WEB_WEEK_BUCKETS: u64 = 28u64
+priv const WEB_DAY_BUCKETS: u64 = 30u64
+
+/// `15:29:32` for the header, in the reader's zone.
+priv fn web_clock(generated_ts: f64, tz: time.TimeZone) -> str {
+    std.time.format_civil(tz.date_time_at(web_stamp(generated_ts.to_i64())), "%H:%M:%S")
+}
+
+/// Unix seconds as the timestamp `time` reads.
+priv fn web_stamp(secs: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+}
+
+/// The next full hour strictly after `generated_ts`, so the newest bucket is whole.
+priv fn web_next_full_hour(generated_ts: f64) -> i64 {
+    floor_div(generated_ts.to_i64(), WEB_HOUR_SECS) * WEB_HOUR_SECS + WEB_HOUR_SECS
+}
+
+/// `count` equal buckets of `width` seconds ending at `end`, as `count + 1` boundaries.
+priv fn web_buckets(end: i64, count: u64, width: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0u64..count + 1u64 {
+        out.push(end - (count - i).to_i64() * width)
+    }
+    out
+}
+
+/// The UTC second of the local midnight, resolving both DST forms `resolve_local` reports.
+/// Toronto never moves its midnight, but the fall-back fold and spring-forward gap are still
+/// answered rather than assumed: a fold keeps the earlier midnight, a gap its first real second.
+priv fn web_midnight(tz: time.TimeZone, local_secs: i64) -> i64 {
+    match tz.resolve_local(local_secs) {
+        .Unique(zone) => local_secs - zone.offset_secs.to_i64()
+        .Ambiguous { earlier, .. } => local_secs - earlier.offset_secs.to_i64()
+        .Gap { before, .. } => local_secs - before.offset_secs.to_i64()
+    }
+}
+
+/// Thirty Toronto calendar days ending with the day `generated_ts` falls on, then the next
+/// midnight, as `31` boundaries.
+priv fn web_calendar_days(generated_ts: f64, tz: time.TimeZone) -> Vec<i64> {
+    let today: std.time.Date = tz.date_time_at(web_stamp(generated_ts.to_i64())).date
+    let first: std.time.Date = std.time.add_days(today, 1i64 - WEB_DAY_BUCKETS.to_i64())
+    let out: Vec<i64> = []
+    for i in 0u64..WEB_DAY_BUCKETS + 1u64 {
+        let date: std.time.Date = std.time.add_days(first, i.to_i64())
+        out.push(web_midnight(tz, std.time.days_from_civil(date) * WEB_DAY_SECS))
+    }
+    out
+}
+
+/// The bucket holding `t`, or `.None` outside the range.
+priv fn web_bucket_of(boundaries: [i64], t: i64) -> Option<u64> {
+    let n: u64 = boundaries.len()
+    if n < 2u64 { return .None }
+    if t < boundaries[0] || t >= boundaries[n - 1u64] { return .None }
+    for i in 0u64..n - 1u64 {
+        if t < boundaries[i + 1u64] { return .Some(i) }
+    }
+    .None
+}
+
+/// `15:00`, the hourly bucket label.
+priv fn web_hour_label(secs: i64, tz: time.TimeZone) -> str {
+    std.time.format_civil(tz.date_time_at(web_stamp(secs)), "%H:%M")
+}
+
+/// `Tue 15:00`, the six-hour bucket label.
+priv fn web_six_hour_label(secs: i64, tz: time.TimeZone) -> str {
+    std.time.format_civil(tz.date_time_at(web_stamp(secs)), "%a %H:%M")
+}
+
+/// `Dec 31`, the calendar-day label.
+priv fn web_day_label(secs: i64, tz: time.TimeZone) -> str {
+    let date: std.time.Date = tz.date_time_at(web_stamp(secs)).date
+    let out: str = std.time.month_short(date.month)
+    out.push(" ")
+    std.text.push_u64(mut out, date.day.to_u64())
+    out
+}
+
+/// The first cell of a row's one-element lists, or `""` when empty.
+priv fn web_first(values: Vec<str>) -> str {
+    if values.len() == 0u64 { return "" }
+    values[0].clone()
+}
+
+/// The plan's tone rule over the raw status.
+priv fn web_tone(status: str) -> str {
+    if status == "THROTTLE" || status == "EXHAUSTED" { return "bad" }
+    if status == "ON PACE" || status == "SURPLUS" || status == "USE NOW (EXPIRING)" || status == "FREE" {
+        return "ok"
+    }
+    "warn"
+}
+
+/// Why a lane has no local usage, exactly as the plan words it.
+priv fn web_usage_note(key: str) -> str {
+    if key == "claude" { return "Cost only. Claude token counts are not recorded." }
+    if key == "codex" || key == "agy" { return "Burn cannot read local usage for this lane." }
+    ""
+}
+
+/// The launch command from the plan's lane table; empty when no table row names the lane.
+priv fn web_command(state: State, key: str, use_now: str) -> str {
+    if key == "claude" {
+        if use_now.len == 0u64 || use_now == EM_DASH { return "claude" }
+        return "claude --model ${use_now}"
+    }
+    if key == "zai" { return "opencode --model ${ZAI}" }
+    if key == "opendesign" { return "opencode --model ${OPENDESIGN_ECO}" }
+    if key == "opencode-go" { return "opencode --model ${GO_FLASH}" }
+    if key == "opencode-free" { return "opencode --model ${FREE_FLASH}" }
+    if key == "agy" { return "agy" }
+    if key == "codex" {
+        return match state.codex.model {
+            .Some(model) => if model.is_empty() { "codex" } else { "codex --model ${model}" }
+            .None => "codex"
+        }
+    }
+    ""
+}
+
+/// The windows a row prints, taken from the same lane budget `assemble_rows` used.
+priv fn web_row_windows(state: State, row: TableRow) -> Vec<WebWindow> {
+    let out: Vec<WebWindow> = []
+    if row.provider == "opencode-free" {
+        if row.left.len() == 0u64 { return out }
+        out.push(WebWindow {
+            id: "free"
+            label: "24h"
+            left: row.left[0].clone()
+            left_pct: row.left_min
+            resets: web_first(row.resets)
+            pace: web_first(row.pace)
+            burn: web_first(row.rate)
+            burn_multiple: .None
+        })
+        return out
+    }
+    let metrics = web_lane_windows(state, row.provider)
+    if metrics.len() == 0u64 { return out }
+    let n: u64 = std.num.min<u64>(metrics.len(), row.left.len())
+    let n = std.num.min<u64>(n, row.resets.len())
+    let n = std.num.min<u64>(n, row.pace.len())
+    let n = std.num.min<u64>(n, row.rate.len())
+    let n = std.num.min<u64>(n, row.rate_burns.len())
+    for k in 0u64..n {
+        out.push(WebWindow {
+            id: metrics[k].id.clone()
+            label: metrics[k].label.clone()
+            left: row.left[k].clone()
+            left_pct: metrics[k].remaining_pct
+            resets: row.resets[k].clone()
+            pace: row.pace[k].clone()
+            burn: row.rate[k].clone()
+            burn_multiple: row.rate_burns[k]
+        })
+    }
+    out
+}
+
+/// The windows `assemble_rows` uses for this provider: the first window for `opendesign`
+/// (which the terminal shows alone), the sorted budget for every other lane.
+priv fn web_lane_windows(state: State, provider: str) -> Vec<LaneWindow> {
+    for i in 0u64..state.lanes.len() {
+        let lane = state.lanes[i].clone()
+        if lane.provider != provider { continue }
+        if provider == "opendesign" {
+            if lane.windows.len() == 0u64 { return [] }
+            let one: Vec<LaneWindow> = [lane.windows[0].clone()]
+            return one
+        }
+        return window_budget(lane)
+    }
+    []
+}
+
+/// One lane in the assembled rows, keeping its order, words and backup group.
+priv fn web_lane(state: State, row: TableRow, backed_off: bool) -> WebLane {
+    WebLane {
+        key: row.provider.clone()
+        name: row.name.clone()
+        best: web_first(row.best)
+        use_now: web_first(row.use_now)
+        status: status_text(row.status)
+        tone: web_tone(row.status)
+        throttled: backed_off
+        command: web_command(state, row.provider, web_first(row.use_now))
+        usage_note: web_usage_note(row.provider)
+        windows: web_row_windows(state, row)
+    }
+}
+
+/// Every lane `assemble_rows` prints, in its order; `throttled` starts after the divider.
+priv fn web_lanes(state: State) -> Vec<WebLane> {
+    let assembled = assemble_rows(state, false)
+    let out: Vec<WebLane> = []
+    let backed_off: bool = false
+    for i in 0u64..assembled.all_rows.len() {
+        match assembled.all_rows[i].clone() {
+            .Divider(_section) => backed_off = true
+            .Row(row) => out.push(web_lane(state, row, backed_off))
+        }
+    }
+    out
+}
+
+/// The lane key one model's rows feed, or `.None` when the lane has no local usage.
+priv fn web_usage_lane(model: str) -> Option<str> {
+    let bytes: [u8] = model
+    let slash: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len(), '/')
+    if slash >= bytes.len() { return .None }
+    let provider: str = model[0u64..slash].clone()
+    let id: str = model[slash + 1u64..bytes.len()].clone()
+    if provider == "opencode-go" { return .Some("opencode-go") }
+    if provider == "opendesign" { return .Some("opendesign") }
+    if provider == "zai-coding-plan" { return .Some("zai") }
+    if provider == "openai" { return .Some("codex") }
+    if provider == "opencode" && std.text.ends_with(id, "-free") { return .Some("opencode-free") }
+    .None
+}
+
+/// `web_usage_lane` for every model in the table, indexed like `UsageRow.model`.
+priv fn web_model_lanes(rows: UsageRows) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for i in 0u64..rows.models.len() {
+        out.push(web_usage_lane(rows.models[i].clone()))
+    }
+    out
+}
+
+/// Which lanes have any local usage source at all. A lane without one is left out of the
+/// series rather than drawn as a false zero line.
+priv fn web_sources(rows: UsageRows, model_lanes: [Option<str>], claude: [Event]) -> Map<str, bool> {
+    let out: Map<str, bool> = std.Map.new<str, bool>()
+    for row in rows.rows {
+        let .Some(key) = model_lanes[row.model.to_u64()].clone() else { continue }
+        if !out.contains_str(key.clone()) { out.insert(key, true) }
+    }
+    if claude.len() > 0u64 { out.insert("claude", true) }
+    out
+}
+
+/// One lane's usage counts per bucket while a range fills.
+priv struct WebAcc {
+    lane: str
+    tokens: Vec<i64>
+    cost: Vec<f64>
+}
+
+priv fn WebAcc.new(lane: str, n: u64) -> WebAcc {
+    let tokens: Vec<i64> = []
+    let cost: Vec<f64> = []
+    for _i in 0u64..n {
+        tokens.push(0i64)
+        cost.push(0.0)
+    }
+    WebAcc { lane: lane.clone(), tokens, cost }
+}
+
+/// Usage series for one range: every sourced lane, in lane order, one value per bucket.
+priv fn web_series(lanes: [WebLane], rows: UsageRows, model_lanes: [Option<str>], claude: [Event], sources: Map<str, bool>, boundaries: [i64]) -> Vec<WebSeries> {
+    let n: u64 = boundaries.len() - 1u64
+    let accs: Vec<WebAcc> = []
+    let index: Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0u64..lanes.len() {
+        let key: str = lanes[i].key.clone()
+        if !sources.contains_str(key) { continue }
+        index.insert(key.clone(), accs.len())
+        accs.push(WebAcc.new(key, n))
+    }
+    for row in rows.rows {
+        let .Some(key) = model_lanes[row.model.to_u64()].clone() else { continue }
+        let .Some(at) = index.lookup_str(key) else { continue }
+        let .Some(b) = web_bucket_of(boundaries, floor_div(row.created_ms, 1000i64)) else { continue }
+        accs[at].tokens[b] = accs[at].tokens[b] + total_tokens(row.tokens)
+        accs[at].cost[b] = accs[at].cost[b] + row.cost
+    }
+    match index.lookup_str("claude") {
+        .Some(at) => {
+            for i in 0u64..claude.len() {
+                let event = claude[i]
+                let .Some(b) = web_bucket_of(boundaries, event.ts.to_i64()) else { continue }
+                accs[at].cost[b] = accs[at].cost[b] + event.cost
+            }
+        }
+        .None => {}
+    }
+    let out: Vec<WebSeries> = []
+    for i in 0u64..accs.len() {
+        let cost: Vec<f64> = []
+        for k in 0u64..accs[i].cost.len() {
+            cost.push(round_6(accs[i].cost[k]))
+        }
+        out.push(WebSeries { lane: accs[i].lane.clone(), tokens: accs[i].tokens.clone(), cost_usd: cost })
+    }
+    out
+}
+
+/// Quota lines for one range: the last sample per bucket for every tracked lane window.
+/// A bucket with no sample stays `null`; only the free pool has no provider window to track,
+/// and its lane still shows its own `left` cell.
+priv fn web_quota(lanes: [WebLane], samples: [QuotaSample], boundaries: [i64]) -> Vec<WebQuotaLine> {
+    let n: u64 = boundaries.len() - 1u64
+    let out: Vec<WebQuotaLine> = []
+    for i in 0u64..lanes.len() {
+        let lane = lanes[i].clone()
+        if lane.key == "opencode-free" { continue }
+        for j in 0u64..lane.windows.len() {
+            let window = lane.windows[j].clone()
+            let key: str = "${lane.key}/${window.id}"
+            let values: Vec<Option<f64>> = []
+            let last: Vec<f64> = []
+            for _k in 0u64..n {
+                values.push(.None)
+                last.push(0.0)
+            }
+            for s in 0u64..samples.len() {
+                let .Some(value) = samples[s].w.lookup_str(key) else { continue }
+                let at: f64 = samples[s].t
+                let .Some(b) = web_bucket_of(boundaries, at.to_i64()) else { continue }
+                if values[b] is .None || at >= last[b] {
+                    values[b] = .Some(value)
+                    last[b] = at
+                }
+            }
+            out.push(WebQuotaLine {
+                lane: lane.key.clone()
+                window: window.id.clone()
+                label: "${lane.name} ${window.label}"
+                left_pct: values
+            })
+        }
+    }
+    out
+}
+
+/// One range out of its boundaries: labels, usage series and quota lines.
+priv fn web_range(id: str, kind: u8, boundaries: Vec<i64>, lanes: [WebLane], rows: UsageRows, model_lanes: [Option<str>], claude: [Event], sources: Map<str, bool>, samples: [QuotaSample], tz: time.TimeZone) -> WebRange {
+    let labels: Vec<str> = []
+    for i in 0u64..boundaries.len() - 1u64 {
+        let text: str = match kind {
+            0u8 => web_hour_label(boundaries[i], tz)
+            1u8 => web_six_hour_label(boundaries[i], tz)
+            _ => web_day_label(boundaries[i], tz)
+        }
+        labels.push(text)
+    }
+    WebRange {
+        id: id.clone()
+        labels
+        series: web_series(lanes, rows, model_lanes, claude, sources, boundaries)
+        quota: web_quota(lanes, samples, boundaries)
+    }
+}
+
 /// Builds the document for one reading.
 pub fn web_state(state: State, rows: UsageRows, claude: [Event], samples: [QuotaSample], tz: time.TimeZone) -> WebState {
-    WebState { schema: 1, demo: false, generated_ts: state.generated_ts, updated: "", lanes: [], ranges: [] }
+    let lanes = web_lanes(state)
+    let model_lanes = web_model_lanes(rows)
+    let sources = web_sources(rows, model_lanes, claude)
+    let end: i64 = web_next_full_hour(state.generated_ts)
+    let hourly = web_buckets(end, WEB_HOUR_BUCKETS, WEB_HOUR_SECS)
+    let six_hourly = web_buckets(end, WEB_WEEK_BUCKETS, WEB_SIX_HOUR_SECS)
+    let daily = web_calendar_days(state.generated_ts, tz)
+    let ranges: Vec<WebRange> = []
+    ranges.push(web_range("24h", 0u8, hourly, lanes, rows, model_lanes, claude, sources, samples, tz))
+    ranges.push(web_range("7d", 1u8, six_hourly, lanes, rows, model_lanes, claude, sources, samples, tz))
+    ranges.push(web_range("30d", 2u8, daily, lanes, rows, model_lanes, claude, sources, samples, tz))
+    WebState {
+        schema: 1
+        demo: false
+        generated_ts: state.generated_ts
+        updated: web_clock(state.generated_ts, tz)
+        lanes
+        ranges
+    }
 }

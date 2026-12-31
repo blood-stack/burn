@@ -1,0 +1,588 @@
+/// `core/web.blood`: the browser document must carry the terminal's own words, and must leave
+/// data it never recorded missing instead of inventing a zero.
+namespace burncore
+
+/// Every `LaneWindow` field so a source can override only what it exercises.
+priv const WEB_BASE_WINDOW: str = r#"{"id":"window","label":"","remaining_pct":0.0,"resets_in":"\u2014","resets_in_seconds":null,"resets_at":null,"days_left":null,"sustain_pct_day":null,"sustain_abs_day":null,"unit":null,"burn_multiple":null,"pool":null,"resets_ts":null,"status":"","local_spend_usd":null,"manual_check":null,"pace_source":null,"spent":null,"projected_remaining_pct":null}"#
+
+/// A `LaneWindow` decoded from `WEB_BASE_WINDOW` with `extras`'s members applied.
+priv fn w_win(extras: str) -> LaneWindow fails { std.json.Bad } {
+    let base = std.json.Value.parse(WEB_BASE_WINDOW)?
+    let over = std.json.Value.parse("{$extras}")?
+    let merged = w_merge(base, over)
+    std.json.decode<LaneWindow>(std.json.encode(merged))?
+}
+
+priv fn w_merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    match over {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            match base {
+                .Object { keys: base_keys, values: base_values } => {
+                    for i in 0u64..base_keys.len() {
+                        let kept = try { over.get(base_keys[i])? } catch {
+                            NotFound { .. } => base_values[i].clone(),
+                        }
+                        out.push(base_keys[i], kept)
+                    }
+                }
+                _ => {}
+            }
+            out.finish()
+        }
+        _ => base,
+    }
+}
+
+/// One available AGY lane; no golden state carries one, yet the plan gives it a command.
+priv fn w_agy_lane() -> Lane fails { std.json.Bad } {
+    let windows: Vec<LaneWindow> = []
+    windows.push(w_win(r#" "id":"gemini_weekly","label":"Gemini 7d","remaining_pct":100.0,"resets_in":"6d 23h","days_left":7.0,"sustain_pct_day":14.3,"burn_multiple":0.0,"status":"SURPLUS" "#)?)
+    Lane {
+        provider: "agy"
+        name: "agy"
+        available: true
+        windows
+        status: "SURPLUS"
+        exhausted_before_reset: .None
+        local_spend: .None
+    }
+}
+
+/// The golden state named `id`, decoded from the already loaded cases.
+priv fn w_state(cases: Vec<std.json.Value>, id: str) -> State fails { std.json.Bad } {
+    for i in 0u64..cases.len() {
+        if burngolden.text(cases[i], "id") == id {
+            let body = cases[i].get("state") ?? .Null
+            return std.json.decode<State>(body.encode())?
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "golden state ${id}", found: .Missing }
+}
+
+/// An ISO 8601 instant as epoch seconds.
+priv fn w_ts(text: str) -> f64 fails { std.Malformed } {
+    parse_ts(.Some(text.clone())) ?? fail std.Malformed { at: 0u64 }
+}
+
+/// A session_message `data` object with one output-token count and one cost.
+priv fn w_msg(provider: str, id: str, output: i64, cost: f64) -> str {
+    let text: str = "{\"model\":{\"providerID\":\""
+    text.push(provider)
+    text.push("\",\"id\":\"")
+    text.push(id)
+    text.push("\"},\"tokens\":{\"output\":")
+    std.text.push_i64(mut text, output)
+    text.push("},\"cost\":")
+    text.push(std.text.fmt_f64_fixed_ties_even(cost, 6u64))
+    text.push("}")
+    text
+}
+
+/// A row as the database hands it to `read_rows`.
+priv fn w_push(mut rows: UsageRows, id: str, created_ms: i64, data: str) -> bool {
+    rows.push_message(id, created_ms, created_ms, data)
+}
+
+/// One recorded quota reading with a single window.
+priv fn w_sample(t: f64, key: str, value: f64) -> QuotaSample {
+    let map = std.Map.new<str, f64>()
+    map.insert(key.clone(), value)
+    QuotaSample { t, w: map }
+}
+
+priv fn w_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 1e-9 * std.num.max(1.0, std.f64.abs(b))
+}
+
+priv fn w_same_opt(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => w_close(x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn w_first(values: Vec<str>) -> str {
+    if values.len() == 0u64 { return "" }
+    values[0].clone()
+}
+
+/// The plan's tone rule, restated from the raw status so the test is not circular.
+priv fn w_tone(status: str) -> str {
+    if status == "THROTTLE" || status == "EXHAUSTED" { return "bad" }
+    if status == "ON PACE" || status == "SURPLUS" || status == "USE NOW (EXPIRING)" || status == "FREE" {
+        return "ok"
+    }
+    "warn"
+}
+
+/// The windows `assemble_rows` prints for `provider`, read straight from the state lanes.
+priv fn w_oracle(state: State, provider: str) -> Vec<LaneWindow> {
+    for i in 0u64..state.lanes.len() {
+        let lane = state.lanes[i]
+        if lane.provider != provider { continue }
+        if provider == "opendesign" {
+            if lane.windows.len() == 0u64 { return [] }
+            let one: Vec<LaneWindow> = [lane.windows[0].clone()]
+            return one
+        }
+        return window_budget(lane)
+    }
+    []
+}
+
+priv fn w_lane(doc: WebState, key: str) -> Option<WebLane> {
+    for i in 0u64..doc.lanes.len() {
+        if doc.lanes[i].key == key { return .Some(doc.lanes[i].clone()) }
+    }
+    .None
+}
+
+priv fn w_command(doc: WebState, key: str) -> str {
+    match w_lane(doc, key) {
+        .Some(lane) => lane.command.clone()
+        .None => ""
+    }
+}
+
+priv fn w_note(doc: WebState, key: str) -> str {
+    match w_lane(doc, key) {
+        .Some(lane) => lane.usage_note.clone()
+        .None => ""
+    }
+}
+
+priv fn w_range_lane(range: WebRange, lane: str) -> Option<WebSeries> {
+    for i in 0u64..range.series.len() {
+        if range.series[i].lane == lane { return .Some(range.series[i].clone()) }
+    }
+    .None
+}
+
+priv fn w_range_tokens(range: WebRange, lane: str) -> Vec<i64> {
+    match w_range_lane(range, lane) {
+        .Some(series) => series.tokens.clone()
+        .None => []
+    }
+}
+
+priv fn w_range_cost(range: WebRange, lane: str) -> Vec<f64> {
+    match w_range_lane(range, lane) {
+        .Some(series) => series.cost_usd.clone()
+        .None => []
+    }
+}
+
+priv fn w_quota_line(range: WebRange, lane: str, window: str) -> Option<WebQuotaLine> {
+    for i in 0u64..range.quota.len() {
+        if range.quota[i].lane == lane && range.quota[i].window == window {
+            return .Some(range.quota[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn w_has_quota_line(range: WebRange, lane: str, window: str) -> bool {
+    w_quota_line(range, lane, window) is .Some(_)
+}
+
+/// A quota line the document must carry; missing is a test failure.
+priv fn w_quota_need(range: WebRange, lane: str, window: str) -> WebQuotaLine fails { std.json.Bad } {
+    match w_quota_line(range, lane, window) {
+        .Some(line) => line
+        .None => fail std.json.Bad { at: 0u64, field: .None, expected: "quota line ${lane} ${window}", found: .Missing }
+    }
+}
+
+priv fn w_null_count(values: [Option<f64>]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..values.len() {
+        if values[i] is .None { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn w_some_count(values: [Option<f64>]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..values.len() {
+        if values[i] is .Some(_) { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn w_sum_i64(values: [i64]) -> i64 {
+    let total: i64 = 0i64
+    for i in 0u64..values.len() { total = total + values[i] }
+    total
+}
+
+priv fn w_sum_f64(values: [f64]) -> f64 {
+    let total: f64 = 0.0
+    for i in 0u64..values.len() { total = total + values[i] }
+    total
+}
+
+test "lanes match assemble_rows on every golden state" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        assert cases.len() == 28u64
+        let no_rows = UsageRows.new()
+        let no_events: Vec<Event> = []
+        let no_samples: Vec<QuotaSample> = []
+        for i in 0u64..cases.len() {
+            let id = burngolden.text(cases[i], "id")
+            let state = w_state(cases, id)?
+            let doc = web_state(state, no_rows, no_events, no_samples, tz)
+            let assembled = assemble_rows(state, false)
+            let rows: Vec<TableRow> = []
+            let backed: Vec<bool> = []
+            let after: bool = false
+            for k in 0u64..assembled.all_rows.len() {
+                match assembled.all_rows[k].clone() {
+                    .Row(row) => {
+                        rows.push(row)
+                        backed.push(after)
+                    }
+                    .Divider(_section) => after = true,
+                }
+            }
+            std.test.assert_eq("${id}: lane count", doc.lanes.len(), rows.len())
+            for k in 0u64..rows.len() {
+                let lane = doc.lanes[k]
+                let row = rows[k]
+                std.test.assert_eq_str("${id}: key", lane.key, row.provider)
+                std.test.assert_eq_str("${id}: ${row.provider} name", lane.name, row.name)
+                std.test.assert_eq_str("${id}: ${row.provider} best", lane.best, w_first(row.best))
+                std.test.assert_eq_str("${id}: ${row.provider} use_now", lane.use_now, w_first(row.use_now))
+                std.test.assert_eq_str("${id}: ${row.provider} status", lane.status, status_text(row.status))
+                std.test.assert_eq_str("${id}: ${row.provider} tone", lane.tone, w_tone(row.status))
+                std.test.assert_eq("${id}: ${row.provider} throttled", lane.throttled, backed[k])
+                if row.provider == "opencode-free" {
+                    std.test.assert_eq("${id}: oc-free window count", lane.windows.len(), 1u64)
+                    std.test.assert_eq("${id}: oc-free left_pct", lane.windows[0].left_pct, row.left_min)
+                    std.test.assert_eq_str("${id}: oc-free window id", lane.windows[0].id, "free")
+                    std.test.assert_eq_str("${id}: oc-free window label", lane.windows[0].label, "24h")
+                    std.test.assert_eq_str("${id}: oc-free left", lane.windows[0].left, row.left[0])
+                    std.test.assert_eq_str("${id}: oc-free resets", lane.windows[0].resets, row.resets[0])
+                    std.test.assert_eq_str("${id}: oc-free pace", lane.windows[0].pace, row.pace[0])
+                    std.test.assert_eq_str("${id}: oc-free burn", lane.windows[0].burn, row.rate[0])
+                    assert lane.windows[0].burn_multiple is .None
+                } else {
+                    let expected = w_oracle(state, row.provider)
+                    std.test.assert_eq("${id}: ${row.provider} window count", lane.windows.len(), expected.len())
+                    for j in 0u64..expected.len() {
+                        std.test.assert_eq_str("${id}: ${row.provider} window id ${j}", lane.windows[j].id, expected[j].id)
+                        std.test.assert_eq_str("${id}: ${row.provider} window label ${j}", lane.windows[j].label, expected[j].label)
+                        assert w_close(lane.windows[j].left_pct, expected[j].remaining_pct)
+                        std.test.assert_eq_str("${id}: ${row.provider} left ${j}", lane.windows[j].left, row.left[j])
+                        std.test.assert_eq_str("${id}: ${row.provider} resets ${j}", lane.windows[j].resets, row.resets[j])
+                        std.test.assert_eq_str("${id}: ${row.provider} pace ${j}", lane.windows[j].pace, row.pace[j])
+                        std.test.assert_eq_str("${id}: ${row.provider} burn ${j}", lane.windows[j].burn, row.rate[j])
+                        assert w_same_opt(lane.windows[j].burn_multiple, row.rate_burns[j])
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "lane commands follow the plan table" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let rows = UsageRows.new()
+        let events: Vec<Event> = []
+        let samples: Vec<QuotaSample> = []
+
+        let opus = w_state(cases, "rolling-throttled")?
+        let doc = web_state(opus, rows, events, samples, tz)
+        std.test.assert_eq_str("claude opus", w_command(doc, "claude"), "claude --model opus")
+        std.test.assert_eq_str("zai", w_command(doc, "zai"), "opencode --model zai-coding-plan/glm-5.4")
+        std.test.assert_eq_str("opendesign", w_command(doc, "opendesign"), "opencode --model opendesign/deepseek-v4.1-flash-eco")
+        std.test.assert_eq_str("opencode-go", w_command(doc, "opencode-go"), "opencode --model opencode-go/deepseek-v4.1-flash")
+        std.test.assert_eq_str("opencode-free", w_command(doc, "opencode-free"), "opencode --model opencode/deepseek-v4.1-flash-free")
+        std.test.assert_eq_str("codex", w_command(doc, "codex"), "codex --model gpt-5.5-codex")
+
+        let sonnet = w_state(cases, "empty-throttled")?
+        let sonnet_doc = web_state(sonnet, rows, events, samples, tz)
+        std.test.assert_eq_str("claude sonnet", w_command(sonnet_doc, "claude"), "claude --model sonnet")
+        sonnet.codex.model = .None
+        let bare = web_state(sonnet, rows, events, samples, tz)
+        std.test.assert_eq_str("codex without a model", w_command(bare, "codex"), "codex")
+
+        let with_agy = w_state(cases, "empty-throttled")?
+        with_agy.lanes.push(w_agy_lane()?)
+        let agy_doc = web_state(with_agy, rows, events, samples, tz)
+        std.test.assert_eq_str("agy", w_command(agy_doc, "agy"), "agy")
+
+        std.test.assert_eq_str("claude note", w_note(doc, "claude"), "Cost only. Claude token counts are not recorded.")
+        std.test.assert_eq_str("codex note", w_note(doc, "codex"), "Burn cannot read local usage for this lane.")
+        std.test.assert_eq_str("agy note", w_note(agy_doc, "agy"), "Burn cannot read local usage for this lane.")
+        std.test.assert_eq_str("zai note", w_note(doc, "zai"), "")
+    }
+}
+
+test "usage series map every provider and drop the rest" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = w_state(cases, "rolling-throttled")?
+        let now_ms = (state.generated_ts * 1000.0).to_i64()
+        let rows = UsageRows.new()
+        assert w_push(mut rows, "go", now_ms - 60000i64, w_msg("opencode-go", "deepseek-v4.1-flash", 10i64, 0.1))
+        assert w_push(mut rows, "od", now_ms - 120000i64, w_msg("opendesign", "deepseek-v4.1-flash-eco", 20i64, 0.2))
+        assert w_push(mut rows, "zai", now_ms - 180000i64, w_msg("zai-coding-plan", "glm-5.4", 30i64, 0.3))
+        assert w_push(mut rows, "codex", now_ms - 240000i64, w_msg("openai", "gpt-5.5-codex", 40i64, 0.4))
+        assert w_push(mut rows, "free", now_ms - 300000i64, w_msg("opencode", "deepseek-v4.1-flash-free", 50i64, 0.5))
+        assert w_push(mut rows, "vision", now_ms - 360000i64, w_msg("opencode", "nemotron-3.5-super-vl-free", 60i64, 0.6))
+        assert w_push(mut rows, "elsewhere", now_ms - 420000i64, w_msg("anthropic", "claude-sonnet-4-5", 70i64, 0.7))
+        assert w_push(mut rows, "unknown", now_ms - 480000i64, "{\"model\":\"?/?\",\"tokens\":{\"output\":80}}")
+        let events: Vec<Event> = []
+        events.push(Event { ts: state.generated_ts - 60.0, cost: 2.5 })
+        let samples: Vec<QuotaSample> = []
+        let doc = web_state(state, rows, events, samples, tz)
+
+        let want: [str; 6] = ["opencode-free", "opendesign", "claude", "codex", "opencode-go", "zai"]
+        std.test.assert_eq("sourced lanes", doc.ranges[0].series.len(), 6u64)
+        for i in 0u64..want.len() {
+            std.test.assert_eq_str("series ${i} follows lane order", doc.ranges[0].series[i].lane, want[i])
+        }
+        for r in 0u64..doc.ranges.len() {
+            std.test.assert_eq("range ${r} keeps every sourced lane", doc.ranges[r].series.len(), 6u64)
+        }
+
+        std.test.assert_eq("opencode-free tokens", w_sum_i64(w_range_tokens(doc.ranges[0], "opencode-free")), 110i64)
+        std.test.assert_eq("opendesign tokens", w_sum_i64(w_range_tokens(doc.ranges[0], "opendesign")), 20i64)
+        std.test.assert_eq("claude tokens", w_sum_i64(w_range_tokens(doc.ranges[0], "claude")), 0i64)
+        std.test.assert_eq("codex tokens", w_sum_i64(w_range_tokens(doc.ranges[0], "codex")), 40i64)
+        std.test.assert_eq("opencode-go tokens", w_sum_i64(w_range_tokens(doc.ranges[0], "opencode-go")), 10i64)
+        std.test.assert_eq("zai tokens", w_sum_i64(w_range_tokens(doc.ranges[0], "zai")), 30i64)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "opencode-free")), 1.1)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "opendesign")), 0.2)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "claude")), 2.5)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "codex")), 0.4)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "opencode-go")), 0.1)
+        assert w_close(w_sum_f64(w_range_cost(doc.ranges[0], "zai")), 0.3)
+
+        // The 70-token anthropic row and the 80-token unknown row never reach a lane.
+        let total: i64 = 0i64
+        for i in 0u64..doc.ranges[0].series.len() {
+            total = total + w_sum_i64(doc.ranges[0].series[i].tokens)
+        }
+        std.test.assert_eq("only mapped rows count", total, 210i64)
+    }
+}
+
+test "hourly buckets end at the next full hour and keep both edges" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = w_state(cases, "rolling-throttled")?
+        let end = floor_div(state.generated_ts.to_i64(), 3600i64) * 3600i64 + 3600i64
+        let rows = UsageRows.new()
+        assert w_push(mut rows, "first", (end - 24i64 * 3600i64) * 1000i64, w_msg("opendesign", "m", 1000i64, 0.0))
+        assert w_push(mut rows, "before", (end - 24i64 * 3600i64 - 1i64) * 1000i64, w_msg("opendesign", "m", 2000i64, 0.0))
+        assert w_push(mut rows, "last-start", (end - 3600i64) * 1000i64, w_msg("opendesign", "m", 4000i64, 0.0))
+        assert w_push(mut rows, "last-1", (end - 3601i64) * 1000i64, w_msg("opendesign", "m", 8000i64, 0.0))
+        assert w_push(mut rows, "last-end", (end - 1i64) * 1000i64, w_msg("opendesign", "m", 16000i64, 0.0))
+        assert w_push(mut rows, "after", end * 1000i64, w_msg("opendesign", "m", 32000i64, 0.0))
+        let events: Vec<Event> = []
+        let samples: Vec<QuotaSample> = []
+        let doc = web_state(state, rows, events, samples, tz)
+
+        let day = doc.ranges[0]
+        std.test.assert_eq("hour labels", day.labels.len(), 24u64)
+        std.test.assert_eq_str("first hour", day.labels[0], "15:00")
+        std.test.assert_eq_str("last hour", day.labels[23], "14:00")
+        let tokens = w_range_tokens(day, "opendesign")
+        std.test.assert_eq("hour tokens", tokens.len(), 24u64)
+        std.test.assert_eq("hour start", tokens[0], 1000i64)
+        std.test.assert_eq("hour before the last", tokens[22], 8000i64)
+        std.test.assert_eq("hour last", tokens[23], 20000i64)
+        std.test.assert_eq("hour total", w_sum_i64(tokens), 29000i64)
+
+        let week = doc.ranges[1]
+        std.test.assert_eq("week labels", week.labels.len(), 28u64)
+        std.test.assert_eq_str("first six hours", week.labels[0], "Tue 15:00")
+        std.test.assert_eq_str("last six hours", week.labels[27], "Tue 09:00")
+        let week_tokens = w_range_tokens(week, "opendesign")
+        std.test.assert_eq("week tokens", week_tokens.len(), 28u64)
+        std.test.assert_eq("week keeps yesterday's rows", w_sum_i64(week_tokens), 31000i64)
+    }
+}
+
+test "calendar days follow Toronto midnights across both DST changes" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let events: Vec<Event> = []
+        let samples: Vec<QuotaSample> = []
+
+        // Fall back: 2026-11-01 is a 25-hour Toronto day.
+        let fall = w_state(cases, "rolling-cursor")?
+        let fall_rows = UsageRows.new()
+        assert w_push(mut fall_rows, "midnight", (w_ts("2026-11-01T00:00:00-04:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 10i64, 0.0))
+        assert w_push(mut fall_rows, "fold-edt", (w_ts("2026-11-01T01:30:00-04:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 20i64, 0.0))
+        assert w_push(mut fall_rows, "fold-est", (w_ts("2026-11-01T01:30:00-05:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 30i64, 0.0))
+        assert w_push(mut fall_rows, "yesterday", (w_ts("2026-10-31T23:59:59-04:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 40i64, 0.0))
+        assert w_push(mut fall_rows, "tomorrow", (w_ts("2026-11-02T00:00:00-05:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 50i64, 0.0))
+        let fall_doc = web_state(fall, fall_rows, events, samples, tz)
+        let fall_days = fall_doc.ranges[2]
+        std.test.assert_eq("fall labels", fall_days.labels.len(), 30u64)
+        std.test.assert_eq_str("fall first day", fall_days.labels[0], "Oct 3")
+        std.test.assert_eq_str("fall last day", fall_days.labels[29], "Nov 1")
+        let fall_tokens = w_range_tokens(fall_days, "opendesign")
+        std.test.assert_eq("fall tokens", fall_tokens.len(), 30u64)
+        std.test.assert_eq("Oct 31 bucket", fall_tokens[28], 40i64)
+        std.test.assert_eq("25-hour Nov 1 bucket", fall_tokens[29], 60i64)
+        std.test.assert_eq("fall total", w_sum_i64(fall_tokens), 100i64)
+
+        // Spring forward: 2026-03-08 is a 23-hour Toronto day.
+        let spring = w_state(cases, "empty-benchmark-100")?
+        let spring_rows = UsageRows.new()
+        assert w_push(mut spring_rows, "midnight", (w_ts("2026-03-08T00:00:00-05:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 10i64, 0.0))
+        assert w_push(mut spring_rows, "late", (w_ts("2026-03-08T23:59:59-04:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 30i64, 0.0))
+        assert w_push(mut spring_rows, "yesterday", (w_ts("2026-03-07T23:59:59-05:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 20i64, 0.0))
+        assert w_push(mut spring_rows, "evening", (w_ts("2026-03-08T23:00:00-04:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 50i64, 0.0))
+        assert w_push(mut spring_rows, "tomorrow", (w_ts("2026-03-09T00:00:00-04:00")? * 1000.0).to_i64(), w_msg("opendesign", "m", 40i64, 0.0))
+        let spring_doc = web_state(spring, spring_rows, events, samples, tz)
+        let spring_days = spring_doc.ranges[2]
+        std.test.assert_eq("spring labels", spring_days.labels.len(), 30u64)
+        std.test.assert_eq_str("spring first day", spring_days.labels[0], "Feb 7")
+        std.test.assert_eq_str("spring last day", spring_days.labels[29], "Mar 8")
+        let spring_tokens = w_range_tokens(spring_days, "opendesign")
+        std.test.assert_eq("spring tokens", spring_tokens.len(), 30u64)
+        std.test.assert_eq("Mar 7 bucket", spring_tokens[28], 20i64)
+        std.test.assert_eq("23-hour Mar 8 bucket", spring_tokens[29], 90i64)
+        std.test.assert_eq("spring total", w_sum_i64(spring_tokens), 110i64)
+    }
+}
+
+test "quota lines keep the last sample per bucket and null the rest" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = w_state(cases, "rolling-throttled")?
+        let end = floor_div(state.generated_ts.to_i64(), 3600i64) * 3600i64 + 3600i64
+        let samples: Vec<QuotaSample> = []
+        samples.push(w_sample((end - 24i64 * 3600i64 + 10i64).to_f64(), "claude/five_hour", 50.0))
+        samples.push(w_sample((end - 24i64 * 3600i64 + 20i64).to_f64(), "claude/five_hour", 51.0))
+        samples.push(w_sample((end - 5i64 * 3600i64).to_f64(), "zai/weekly", 99.0))
+        samples.push(w_sample((end - 8i64 * 3600i64).to_f64(), "codex/window:720h", 80.0))
+        samples.push(w_sample((end - 3i64 * 3600i64).to_f64(), "opencode-free/free", 42.0))
+        samples.push(w_sample((end - 100i64 * 3600i64).to_f64(), "claude/five_hour", 7.0))
+        let rows = UsageRows.new()
+        let events: Vec<Event> = []
+        let doc = web_state(state, rows, events, samples, tz)
+
+        let day = doc.ranges[0]
+        std.test.assert_eq("one line per tracked window", day.quota.len(), 6u64)
+        let claude5 = w_quota_need(day, "claude", "five_hour")?
+        std.test.assert_eq_str("claude 5h label", claude5.label, "claude 5h")
+        std.test.assert_eq("claude 5h buckets", claude5.left_pct.len(), 24u64)
+        match claude5.left_pct[0] {
+            .Some(value) => assert w_close(value, 51.0)
+            .None => std.test.fail_msg("claude 5h bucket 0 is missing")
+        }
+        match claude5.left_pct[1] {
+            .Some(_) => std.test.fail_msg("claude 5h bucket 1 should be missing")
+            .None => {}
+        }
+        std.test.assert_eq("claude 5h keeps only the latest sample", w_some_count(claude5.left_pct), 1u64)
+        std.test.assert_eq("claude 5h nulls", w_null_count(claude5.left_pct), 23u64)
+
+        let zai7 = w_quota_need(day, "zai", "weekly")?
+        match zai7.left_pct[19] {
+            .Some(value) => assert w_close(value, 99.0)
+            .None => std.test.fail_msg("zai 7d bucket 19 is missing")
+        }
+        let codex = w_quota_need(day, "codex", "window:720h")?
+        match codex.left_pct[16] {
+            .Some(value) => assert w_close(value, 80.0)
+            .None => std.test.fail_msg("codex 7d bucket 16 is missing")
+        }
+
+        // The free pool has no provider quota window, and a sample for it must not invent one.
+        assert !w_has_quota_line(day, "opencode-free", "free")
+        // A tracked window with no recorded sample is null everywhere, never zero.
+        let od = w_quota_need(day, "opendesign", "rolling_7d")?
+        std.test.assert_eq("od starts empty", w_null_count(od.left_pct), 24u64)
+
+        // The 100-hour sample is outside 24h, so it appears only in the 7d range, while the
+        // two samples at the 24h edge land in a later 7d bucket.
+        let week = doc.ranges[1]
+        let claude5_week = w_quota_need(week, "claude", "five_hour")?
+        std.test.assert_eq("7d keeps both recorded buckets", w_some_count(claude5_week.left_pct), 2u64)
+        std.test.assert_eq("7d nulls elsewhere", w_null_count(claude5_week.left_pct), 26u64)
+        match claude5_week.left_pct[11] {
+            .Some(value) => assert w_close(value, 7.0)
+            .None => std.test.fail_msg("7d bucket 11 is missing the 100-hour sample")
+        }
+        match claude5_week.left_pct[24] {
+            .Some(value) => assert w_close(value, 51.0)
+            .None => std.test.fail_msg("7d bucket 24 is missing the 24-hour edge sample")
+        }
+        match claude5_week.left_pct[0] {
+            .Some(_) => std.test.fail_msg("7d bucket 0 should be missing")
+            .None => {}
+        }
+    }
+}
+
+test "the shared fixture decodes and encodes unchanged" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("web/fixtures/state.json")?
+        let doc = std.json.decode<WebState>(text)?
+        assert doc.schema == 1
+        assert doc.demo
+        assert doc.lanes.len() == 7u64
+        assert doc.ranges.len() == 3u64
+        for i in 0u64..doc.ranges.len() {
+            let range = doc.ranges[i]
+            for j in 0u64..range.series.len() {
+                assert range.series[j].tokens.len() == range.labels.len()
+                assert range.series[j].cost_usd.len() == range.labels.len()
+            }
+            for j in 0u64..range.quota.len() {
+                assert range.quota[j].left_pct.len() == range.labels.len()
+            }
+        }
+        assert std.json.Value.parse(std.json.encode(doc))? == std.json.Value.parse(text)?
+    }
+}
+
+test "the encoded document carries no account keys or emails" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = w_state(cases, "rolling-throttled")?
+        let rows = UsageRows.new()
+        assert w_push(mut rows, "mixed", (state.generated_ts * 1000.0).to_i64(), w_msg("opendesign", "deepseek-v4.1-flash-eco", 5i64, 0.05))
+        let events: Vec<Event> = []
+        events.push(Event { ts: state.generated_ts, cost: 1.25 })
+        let samples: Vec<QuotaSample> = []
+        let doc = web_state(state, rows, events, samples, tz)
+        let text = std.json.encode(doc)
+        assert !std.text.contains(text, "accountKeys")
+        assert !std.text.contains(text, "@")
+        assert text.len < 262144u64
+    }
+}
+
+test "a lane with no local usage source has no series" {
+    provide { std.sys.Host } {
+        let tz = time.load_system("America/Toronto")?
+        let cases = burngolden.lines("state_cases.jsonl")?
+        let state = w_state(cases, "rolling-throttled")?
+        let rows = UsageRows.new()
+        let events: Vec<Event> = []
+        let samples: Vec<QuotaSample> = []
+        let doc = web_state(state, rows, events, samples, tz)
+        for r in 0u64..doc.ranges.len() {
+            std.test.assert_eq("range ${r} invents no series", doc.ranges[r].series.len(), 0u64)
+        }
+        std.test.assert_eq_str("updated local clock", doc.updated, "14:00:00")
+    }
+}
