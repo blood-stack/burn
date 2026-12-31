@@ -31,7 +31,13 @@
 - Destroying the GPU device before the data arrives shows the alert and throws nothing.
 - 53,622 random steps over four seeds (clock jumps, resizes, pointer moves, messages) caused no Wasm trap.
 
+## Recurrence
+
+The rewritten `burn.js` from the `web-host` card stored each message without waking the renderer again, so the
+page would have stayed blank. Its ten tests passed, because the fake runtime had no idea of "drawn". Review
+caught it before release. The fake now counts drawn messages, and a test requires every message to be drawn.
+
 ## Follow-up
 
 - Check WebGPU pixels in a visible window. A `WebGPU` label is not proof that anything was drawn.
-- `web-host` must cover GPU loss in `web/tests/host.mjs`.
+- Done: `web/tests/host.mjs` covers GPU loss before and after the first reading.
