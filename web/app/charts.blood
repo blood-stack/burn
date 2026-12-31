@@ -52,7 +52,8 @@ priv fn usage_data(doc: WebState, range: WebRange, unit: Unit, lane: str, t: por
         if unit == .Tokens && !has_tokens(s) { continue }
         let slot = lane_slot(doc.lanes.view_of(), s.lane)
         let values = if unit == .Cost { s.cost_usd.clone() } else { [n.to_f64() for n in s.tokens] }
-        series.push(poraui.ChartSeries { label: s.lane.clone(), values: move values, color: .Some(t.chart(slot)) })
+        let label = if slot < doc.lanes.len() { doc.lanes[slot].name.clone() } else { s.lane.clone() }
+        series.push(poraui.ChartSeries { label: move label, values: move values, color: .Some(t.chart(slot)) })
     }
     let format: poraui.core.ChartFormat = if unit == .Cost { .Currency } else { .Compact }
     poraui.ChartData.new(range.labels.clone(), move series, format)

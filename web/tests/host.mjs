@@ -9,6 +9,7 @@ import { setImmediate as settle } from 'node:timers/promises'
 const require = createRequire(import.meta.url)
 const host = require('../host/burn.js')
 
+const doc_at = ts => DOC.replace('1798748972.0', ts)
 const DOC = '{"schema":1,"demo":false,"generated_ts":1798748972.0,"updated":"15:29:32","lanes":[],"ranges":[]}'
 const DEMO = '{"schema":1,"demo":true,"generated_ts":1798748972.0,"updated":"15:29:32","lanes":[],"ranges":[]}'
 
@@ -80,6 +81,7 @@ function makeRuntime({ loss = null } = {}) {
     calls: [],
     pending: '',
     takeCopies: 0,
+    drawn: 0,
     message(kind, text = '') {
       if (ui.dead) throw Error('Blood Wasm surface trapped and must be reopened')
       ui.calls.push({ kind, text })
@@ -99,8 +101,14 @@ function makeRuntime({ loss = null } = {}) {
     async start(options) {
       runtime.options = options
       if (loss) throw loss
-      options.onStart?.({ ui, send() {} })
+      // Like the real host: a message changes the app, but only `send` draws it.
+      options.onStart?.({ ui, send: runtime.input })
       return () => {}
+    },
+    /// Any input, or a wake: step, draw, then report the frame in the same call.
+    input() {
+      ui.drawn = ui.calls.length
+      runtime.options.onFrame?.({}, 'Canvas 2D')
     },
     lose() {
       ui.dead = true
@@ -138,7 +146,6 @@ async function boot({
     document: doc,
     location: { hostname: live ? '127.0.0.1' : 'bloodstack.dev' },
     navigator,
-    surface: doc.getElementById('surface'),
     fetch: fetched.fetch,
     start: runtime.start,
     setTimer: clock.setTimer,
@@ -172,7 +179,7 @@ test('the page carries the public metadata and both live regions', async () => {
 test('polls /api/state now and every five seconds', async () => {
   const { clock, runtime, fetched } = await boot()
   assert.deepEqual(fetched.paths.map(p => p.path), ['/api/state'])
-  assert.deepEqual(fetched.paths[0].init, { cache: 'no-store', headers: { accept: 'application/json' } })
+  assert.equal(fetched.paths[0].init.cache, 'no-store')
   assert.deepEqual(runtime.ui.calls, [{ kind: 0, text: DOC }])
   clock.advance(host.POLL_MS)
   await settle()
@@ -220,15 +227,13 @@ test('a failed reading is offline and the next good one recovers', async () => {
 
 test('a reading older than 90 seconds goes stale once', async () => {
   let fail = false
-  const { clock, doc, runtime } = await boot({
+  const { clock, runtime } = await boot({
     respond: async () => { if (fail) throw Error('network down'); return json(DOC) },
   })
   fail = true
   clock.advance(host.STALE_MS + host.POLL_MS)
   await settle()
   assert.deepEqual(runtime.ui.calls.map(c => c.kind), [0, 1, 2])
-  assert.match(doc.getElementById('status').textContent, /stale/i)
-  assert.equal(doc.getElementById('status').hidden, false)
 
   const stale = runtime.ui.calls.filter(c => c.kind === 2).length
   clock.advance(host.POLL_MS)
@@ -239,26 +244,26 @@ test('a reading older than 90 seconds goes stale once', async () => {
   fail = false
   clock.advance(host.POLL_MS)
   await settle()
-  assert.deepEqual(runtime.ui.calls.map(c => c.kind), [0, 1, 2, 1, 0])
-  assert.equal(doc.getElementById('status').hidden, true)
+  // The same old reading comes back: the server is up, but its data is still stale.
+  assert.deepEqual(runtime.ui.calls.map(c => c.kind), [0, 1, 2, 1, 0, 2])
 })
 
 test('copy takes the pending command in the same click and reports success', async () => {
   let written = null
   const clipboard = async text => { written = text }
-  const { doc, runtime } = await boot({ clipboard })
+  const { clock, doc, runtime } = await boot({ clipboard })
   runtime.ui.pending = 'claude --model sonnet'
-  doc.getElementById('surface').fire('pointerup')
+  runtime.input()
+  assert.equal(written, 'claude --model sonnet', 'written inside the gesture')
   await settle()
-  assert.equal(runtime.ui.takeCopies, 1)
-  assert.equal(written, 'claude --model sonnet')
   assert.equal(runtime.ui.calls.at(-1).kind, 3)
   assert.equal(doc.getElementById('status').textContent, 'Copied to clipboard.')
   assert.equal(doc.getElementById('status').hidden, false)
 
-  doc.getElementById('surface').fire('click')
+  runtime.input()
   await settle()
-  assert.equal(runtime.ui.takeCopies, 2)
+  clock.advance(host.NOTE_MS)
+  assert.equal(doc.getElementById('status').hidden, true)
   assert.equal(runtime.ui.calls.filter(c => c.kind === 3).length, 1)
 })
 
@@ -266,11 +271,11 @@ test('a refused clipboard reports copy failure without losing the reading', asyn
   const clipboard = async () => { throw Error('NotAllowedError') }
   const { doc, runtime } = await boot({ clipboard })
   runtime.ui.pending = 'opencode --model GO_FLASH'
-  doc.getElementById('surface').fire('pointerup')
+  runtime.input()
   await settle()
   assert.equal(runtime.ui.calls.at(-1).kind, 4)
-  assert.equal(doc.getElementById('alert').textContent, 'Copy blocked. Select the command and copy it.')
-  assert.equal(doc.getElementById('alert').hidden, false)
+  // The app shows the sentence itself, so the page must not cover the header with a second one.
+  assert.equal(doc.getElementById('alert').hidden, true)
   assert.deepEqual(runtime.ui.calls[0], { kind: 0, text: DOC })
 })
 
@@ -313,8 +318,50 @@ test('a GPU loss after the first reading stops every later call', async () => {
   assert.equal(runtime.ui.calls.length, 1)
   assert.equal(clock.pending(), 0)
 
+  const taken = runtime.ui.takeCopies
   runtime.ui.pending = 'agy'
-  doc.getElementById('surface').fire('pointerup')
+  runtime.input()
   await settle()
-  assert.equal(runtime.ui.takeCopies, 0)
+  assert.equal(runtime.ui.takeCopies, taken)
+})
+
+test('every message is drawn, not only stored', async () => {
+  let fail = false
+  const { clock, runtime } = await boot({
+    clipboard: async () => {},
+    respond: async () => { if (fail) throw Error('network down'); return json(DOC) },
+  })
+  assert.equal(runtime.ui.drawn, 1)
+  fail = true
+  clock.advance(host.STALE_MS + host.POLL_MS)
+  await settle()
+  assert.equal(runtime.ui.drawn, runtime.ui.calls.length)
+  runtime.ui.pending = 'agy'
+  runtime.input()
+  await settle()
+  assert.equal(runtime.ui.calls.at(-1).kind, 3)
+  assert.equal(runtime.ui.drawn, runtime.ui.calls.length)
+})
+
+test('a server that repeats one old reading is stale until a newer one arrives', async () => {
+  let ts = '100.0'
+  const { clock, runtime } = await boot({ respond: async () => json(doc_at(ts)) })
+  for (let i = 0; i < host.STALE_MS / host.POLL_MS; i++) { clock.advance(host.POLL_MS); await settle() }
+  assert.equal(runtime.ui.calls.at(-1).kind, 2)
+  ts = '200.0'
+  clock.advance(host.POLL_MS)
+  await settle()
+  assert.equal(runtime.ui.calls.at(-1).kind, 0)
+})
+
+test('every request carries a timeout, so a hung server becomes offline', async () => {
+  const { fetched } = await boot()
+  assert.ok(fetched.paths[0].init.signal instanceof AbortSignal)
+})
+
+test('a runtime error after start is shown with its message', async () => {
+  const { doc, runtime, page } = await boot()
+  runtime.options.onError(Error('device lost'))
+  assert.equal(page.closed, true)
+  assert.match(doc.getElementById('alert').textContent, /device lost/)
 })

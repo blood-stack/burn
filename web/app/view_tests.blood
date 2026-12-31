@@ -119,7 +119,7 @@ test "a poll keeps the open lane and the hidden series" {
         let cmds = ui.Cmds.new<Msg>()
         push(mut s, Msg.State { doc: fixture()? }, mut cmds)
         assert s.selected == "opendesign"
-        assert s.usage.series() == 1 && s.usage.name(0) == "opendesign"
+        assert s.usage.series() == 1 && s.usage.name(0) == "od"
         assert !s.usage_state.is_visible(0)
     }
 }

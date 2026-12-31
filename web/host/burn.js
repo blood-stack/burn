@@ -2,6 +2,8 @@
 // command the app exposes. Nothing is stored here and no request leaves this origin.
 const POLL_MS = 5000
 const STALE_MS = 90000
+const TIMEOUT_MS = 10000
+const NOTE_MS = 2500
 const API = '/api/state'
 const DEMO = './demo.json'
 const STOPPED = 'Rendering stopped. Reload to reconnect.'
@@ -23,14 +25,15 @@ function createHost(env) {
   const now = env.now ?? (() => Date.now())
   const alertEl = doc?.getElementById('alert') ?? null
   const statusEl = doc?.getElementById('status') ?? null
-  const surface = env.surface ?? doc?.getElementById('surface') ?? null
 
   let win = null
+  let wake = null
   let booted = false
   let stopped = false
   let generation = 0
   let timer = null
-  let lastGood = -1
+  let reading = null
+  let readingSince = 0
   let staleSent = false
 
   function setText(el, text) {
@@ -57,7 +60,10 @@ function createHost(env) {
       return false
     }
     try {
-      return !!win.message(kind, text)
+      const taken = !!win.message(kind, text)
+      // `message` only changes the app; the page stays as it was until the next step.
+      if (taken) wake()
+      return taken
     } catch {
       shutdown(STOPPED)
       return false
@@ -65,17 +71,18 @@ function createHost(env) {
   }
 
   async function read(path) {
-    const res = await fetchFn(path, { cache: 'no-store', headers: { accept: 'application/json' } })
+    const res = await fetchFn(path, {
+      cache: 'no-store', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
     if (!res || !res.ok) throw Error(`Reading ${path} failed`)
     return res.text()
   }
 
-  /// The last reading is over 90 seconds old; say so once until a fresh one arrives.
+  /// Say once that the reading on screen has not changed for 90 seconds. Measured on this clock, so a
+  /// phone whose time differs from the server's is not misled.
   function markStale() {
-    if (stopped || staleSent || lastGood < 0) return
-    if (now() - lastGood < STALE_MS) return
-    staleSent = true
-    if (send(2)) setText(statusEl, 'Stale. The last reading is more than 90 seconds old.')
+    if (staleSent || reading === null || now() - readingSince < STALE_MS) return
+    staleSent = send(2)
   }
 
   function schedule() {
@@ -102,10 +109,14 @@ function createHost(env) {
     }
     if (run !== generation || stopped) return
     if (send(0, text)) {
-      lastGood = now()
+      const stamp = JSON.parse(text).generated_ts
+      if (stamp !== reading) {
+        reading = stamp
+        readingSince = now()
+      }
+      // A state message clears the chip, so an unchanged old reading has to set it again.
       staleSent = false
-      setText(alertEl, '')
-      setText(statusEl, '')
+      markStale()
     }
     schedule()
   }
@@ -131,8 +142,10 @@ function createHost(env) {
     poll()
   }
 
-  /// `burn_take_copy` in the click that pressed Copy, while the pending text is still there.
-  function onCopy() {
+  /// Runs after every step, inside the click, tap or key press that caused it, which is when the
+  /// browser allows a clipboard write.
+  function onFrame(_frame, renderer) {
+    if (doc?.documentElement) doc.documentElement.dataset.renderer = renderer
     if (stopped || !win || win.dead) return
     let text = ''
     try {
@@ -154,12 +167,10 @@ function createHost(env) {
       () => {
         if (send(3)) {
           setText(statusEl, 'Copied to clipboard.')
-          setText(alertEl, '')
+          setTimer(() => setText(statusEl, ''), NOTE_MS)
         }
       },
-      () => {
-        if (send(4)) setText(alertEl, 'Copy blocked. Select the command and copy it.')
-      },
+      () => { send(4) },
     )
   }
 
@@ -174,7 +185,12 @@ function createHost(env) {
     try {
       await startFn({
         captureScroll: true,
-        onStart({ ui }) { win = ui },
+        onStart({ ui, send: step }) { win = ui; wake = step },
+        onFrame,
+        onError(error) {
+          shutdown(STOPPED)
+          setText(alertEl, `${STOPPED} ${error?.message ?? error}`)
+        },
         onTeardown() { shutdown(STOPPED) },
       })
     } catch (error) {
@@ -182,10 +198,6 @@ function createHost(env) {
       return
     }
     if (stopped) return
-    if (typeof surface?.addEventListener === 'function') {
-      surface.addEventListener('pointerup', onCopy)
-      surface.addEventListener('click', onCopy)
-    }
     doc?.addEventListener?.('visibilitychange', onVisibility)
     if (isLiveHost(location)) await poll()
     else await loadDemo()
@@ -209,7 +221,7 @@ async function boot(env) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { createHost, isLiveHost, POLL_MS, STALE_MS }
+  module.exports = { createHost, isLiveHost, POLL_MS, STALE_MS, NOTE_MS }
 }
 
 if (typeof document !== 'undefined' && document.getElementById('surface')) {
@@ -217,7 +229,6 @@ if (typeof document !== 'undefined' && document.getElementById('surface')) {
     document,
     location,
     navigator,
-    surface: document.getElementById('surface'),
     fetch: (...args) => fetch(...args),
   }).catch(() => {})
 }
