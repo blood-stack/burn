@@ -1,0 +1,120 @@
+/// The quota sample history: one sample per five minutes while Burn runs.
+namespace burn
+
+pub const HISTORY_SCHEMA: i64 = 1
+pub const SAMPLE_INTERVAL_S: f64 = 300.0
+pub const PAYLOAD_MAX_AGE_S: f64 = 120.0
+pub const RETENTION_S: f64 = 32.0 * 86400.0
+
+pub fn history_path(paths: Paths) -> str { std.path.join(paths.state_dir, "quota-history.json") }
+
+priv fn quarantine_path(paths: Paths) -> str { std.path.join(paths.state_dir, "quota-history.bad.json") }
+
+/// Renames a file no reader can parse so it is never overwritten in place.
+priv fn quarantine(paths: Paths) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.rename(history_path(paths), quarantine_path(paths)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Reads every sample, or `.None` when this file must not be replaced.
+priv fn read_samples(paths: Paths) -> Option<Vec<burncore.QuotaSample>> needs { std.sys.Fs } {
+    let path = history_path(paths)
+    let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Some([]) }
+            return .None
+        }
+        std.Malformed { .. } => return .None,
+    }
+    let doc: std.json.Value = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return if quarantine(paths) { .Some([]) } else { .None }
+    }
+    let schema = (doc.get("schema") ?? std.json.Value.Null).as_f64()
+    if schema is .Some(_) {
+        // A schema this writer does not understand is left for the version that wrote it.
+        if schema != .Some(HISTORY_SCHEMA.to_f64()) { return .None }
+    } else {
+        return if quarantine(paths) { .Some([]) } else { .None }
+    }
+    let fields = doc.get("samples") ?? std.json.Value.Null
+    if !fields.is_array() { return if quarantine(paths) { .Some([]) } else { .None } }
+    let decoded: Vec<burncore.QuotaSample> = try { std.json.decode<Vec<burncore.QuotaSample>>(fields.encode())? } catch {
+        std.json.Bad { .. } => return if quarantine(paths) { .Some([]) } else { .None }
+    }
+    .Some(decoded)
+}
+
+/// Every recorded sample, empty when there is no history or it cannot be read.
+pub fn load_history(paths: Paths) -> Vec<burncore.QuotaSample> needs { std.sys.Fs } {
+    match read_samples(paths) {
+        .Some(samples) => samples
+        .None => []
+    }
+}
+
+/// The recorded percentage of every window the payload names; absent values stay absent.
+priv fn sample_of(quota: std.json.Value, t: f64) -> burncore.QuotaSample {
+    let w = std.Map.new<str, f64>()
+    match quota.get("providers") ?? std.json.Value.Null {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let provider = items[i].clone()
+                let name = (provider.get("provider") ?? std.json.Value.Null).as_str() ?? ""
+                if name.is_empty() { continue }
+                match provider.get("windows") ?? std.json.Value.Null {
+                    .List { items: windows } => {
+                        for j in 0u64..windows.len() {
+                            let window = windows[j].clone()
+                            let id = (window.get("id") ?? std.json.Value.Null).as_str() ?? ""
+                            if id.is_empty() { continue }
+                            let left = (window.get("percentRemaining") ?? std.json.Value.Null).as_f64() ?? continue
+                            w.insert("${name}/${id}", left)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    burncore.QuotaSample { t, w }
+}
+
+/// Skips a payload quota-axi generated too long before this reading.
+priv fn payload_is_stale(quota: std.json.Value, now: f64) -> bool {
+    let stamp = (quota.get("generatedAt") ?? std.json.Value.Null).as_str() ?? return false
+    let at = burncore.parse_ts(.Some(stamp)) ?? return false
+    now - at > PAYLOAD_MAX_AGE_S
+}
+
+/// Skips a history file written less than five minutes ago.
+priv fn file_is_fresh(path: str, now: f64) -> bool needs { std.sys.Fs } {
+    let meta = match try std.sys.Fs.stat(path) {
+        .Ok(stat) => stat
+        .Err(_) => return false,
+    }
+    let written = meta.modified.ns.to_f64() / 1e9
+    now - written < SAMPLE_INTERVAL_S
+}
+
+/// Appends one sample, keeping the last 32 days. Never replaces a file it cannot read.
+pub fn record_sample(paths: Paths, state: burncore.State, quota: std.json.Value, now: f64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if payload_is_stale(quota, now) { return }
+    let path = history_path(paths)
+    if file_is_fresh(path, now) { return }
+    let samples = match read_samples(paths) {
+        .Some(samples) => samples
+        .None => return
+    }
+    samples.push(sample_of(quota, state.generated_ts))
+    samples.sort_by(|a: burncore.QuotaSample, b: burncore.QuotaSample| -> std.Ordering { std.Ord.cmp(a.t, b.t) })
+    let cutoff = now - RETENTION_S
+    let kept: Vec<burncore.QuotaSample> = []
+    for sample in samples {
+        if sample.t >= cutoff { kept.push(sample.clone()) }
+    }
+    write_atomic(path, "{\"schema\":$HISTORY_SCHEMA,\"samples\":${std.json.encode(kept)}}")?
+}

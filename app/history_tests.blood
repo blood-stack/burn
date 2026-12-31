@@ -1,0 +1,139 @@
+/// Recording and loading the quota sample history.
+namespace burn
+
+priv fn paths_for(dir: str) -> Paths needs { std.sys.Fs } {
+    let p = provide { std.sys.Env.Empty } { Paths.from_env() }
+    p.state_dir = std.path.join(dir, "state")
+    p.opencode_db = std.path.join(dir, "missing.db")
+    p.db_label = p.opencode_db.clone()
+    p.claude_projects = std.path.join(dir, "claude")
+    p.codex_config = std.path.join(dir, "codex.toml")
+    p.codex_config_src = p.codex_config.clone()
+    p.codex_override = true
+    p
+}
+
+/// The recorded state's shape with an exact reading time.
+priv fn state_at(ts: f64) -> burncore.State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = burngolden.lines("state_cases.jsonl")?
+    let state = std.json.decode<burncore.State>((cases[0].get("state") ?? std.json.Value.Null).encode())?
+    state.generated_ts = ts
+    state
+}
+
+/// One quota-axi payload: a monthly value, a window with no percentage, and a null percentage.
+priv fn quota_doc(stamp: str, remaining: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"generatedAt\":\"$stamp\",\"providers\":[{\"provider\":\"opencode-go\",\"windows\":[{\"id\":\"monthly\",\"percentRemaining\":$remaining},{\"id\":\"weekly\"},{\"id\":\"rolling\",\"percentRemaining\":null}]},{\"provider\":\"claude\",\"windows\":[{\"id\":\"five_hour\",\"percentRemaining\":71}]}]}")?
+}
+
+priv fn set_mtime(path: str, at: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ns = (at * 1e9).to_i64()
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+
+test "a_history_file_under_300_seconds_is_not_replaced" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let path = history_path(p)
+        let original = "{\"schema\":1,\"samples\":[{\"t\":900,\"w\":{\"opencode-go/monthly\":80}}]}"
+        write_atomic(path, original)?
+        set_mtime(path, 900.0)?
+        record_sample(p, state_at(1000.0)?, quota_doc("1970-01-01T00:16:40Z", "70")?, 1000.0)?
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "a_fresh_reading_records_one_sample_and_skips_absent_values" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let now = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        record_sample(p, state_at(now)?, quota_doc("2026-12-15T18:59:00Z", "80")?, now)?
+        let samples = load_history(p)
+        assert samples.len() == 1u64
+        assert samples[0].t == now
+        assert samples[0].w.get_str("opencode-go/monthly")? == 80.0
+        assert samples[0].w.get_str("claude/five_hour")? == 71.0
+        assert (try samples[0].w.get_str("opencode-go/weekly")) is .Err
+        assert (try samples[0].w.get_str("opencode-go/rolling")) is .Err
+    }
+}
+
+test "a_payload_older_than_120_seconds_is_not_recorded" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let base = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        record_sample(p, state_at(base + 121.0)?, quota_doc("2026-12-15T19:00:00Z", "80")?, base + 121.0)?
+        assert (try std.sys.Fs.stat(history_path(p))) is .Err
+    }
+}
+
+test "history_keeps_thirty_two_days" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let path = history_path(p)
+        let now = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        let old = now - 33.0 * 86400.0
+        write_atomic(path, "{\"schema\":1,\"samples\":[{\"t\":$old,\"w\":{\"opencode-go/monthly\":90}}]}")?
+        set_mtime(path, now - 10000.0)?
+        record_sample(p, state_at(now)?, quota_doc("2026-12-15T18:59:00Z", "80")?, now)?
+        let samples = load_history(p)
+        assert samples.len() == 1u64
+        assert samples[0].t == now
+        assert samples[0].w.get_str("opencode-go/monthly")? == 80.0
+    }
+}
+
+test "corrupt_history_is_renamed_and_not_overwritten" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let path = history_path(p)
+        let corrupt = "not json at all"
+        write_atomic(path, corrupt)?
+        set_mtime(path, 100.0)?
+        let now = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        record_sample(p, state_at(now)?, quota_doc("2026-12-15T18:59:00Z", "80")?, now)?
+        let bad = std.path.join(p.state_dir, "quota-history.bad.json")
+        assert std.sys.Fs.read_text(bad)? == corrupt
+        assert load_history(p).len() == 1u64
+    }
+}
+
+test "an_unknown_schema_is_left_alone" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let path = history_path(p)
+        let newer = "{\"schema\":2,\"samples\":[]}"
+        write_atomic(path, newer)?
+        set_mtime(path, 100.0)?
+        let now = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        record_sample(p, state_at(now)?, quota_doc("2026-12-15T18:59:00Z", "80")?, now)?
+        assert std.sys.Fs.read_text(path)? == newer
+        assert (try std.sys.Fs.stat(std.path.join(p.state_dir, "quota-history.bad.json"))) is .Err
+    }
+}
+
+test "save_false_writes_no_history" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = paths_for(d.path())
+        let now = burncore.parse_ts(.Some("2026-12-15T19:00:00Z")) ?? 0.0
+        let quota = quota_doc("2026-12-15T19:00:00Z", "80")?
+        let cache = open_cache(p)
+        let state = read_state(p, time.TimeZone.utc(), now, quota, false, "on", mut cache)?
+        assert state.schema_version == 3
+        assert (try std.sys.Fs.stat(history_path(p))) is .Err
+    }
+}

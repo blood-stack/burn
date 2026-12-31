@@ -66,6 +66,7 @@ priv fn read_state(paths: Paths, tz: time.TimeZone, now: f64, quota: std.json.Va
         let json = burncore.python_json_dumps(burncore.python_state_value(state, quota))
         write_atomic("${paths.state_dir}/routing-state.json", json)?
         write_atomic("${paths.state_dir}/context.md", burncore.context_block(state))?
+        let _ = try record_sample(paths, state, quota, now)
     }
     state
 }
