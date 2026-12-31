@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "burncore", caps: [.Fs] }
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "time", caps: [.Fs] }
     ]
     test_deps: [Dep { name: "burngolden" }]

@@ -2,5 +2,5 @@
 /// `golden/` the test-only fixture helpers. Packages in `pkg/` are vendored by `scripts/vendor`.
 Workspace {
     toolchain: "0.0.25"
-    members: ["core", "app", "golden", "gate", "pkg/bsqlite", "pkg/time", "pkg/verify"]
+    members: ["core", "app", "golden", "gate", "pkg/bsqlite", "pkg/html", "pkg/http", "pkg/schedule", "pkg/time", "pkg/tls", "pkg/tls/io", "pkg/verify"]
 }

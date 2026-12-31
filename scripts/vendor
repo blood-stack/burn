@@ -4,13 +4,13 @@ set -euo pipefail
 usage() { echo 'usage: scripts/vendor   (BLOOD_SRC=DIR picks the Blood checkout; no-op when pkg/ is current)'; }
 case "${1:-}" in -h|--help) usage; exit 0 ;; '') ;; *) usage >&2; exit 2 ;; esac
 cd "$(dirname "$0")/.."
-want=v0.0.25   # pkg/verify is only a test dependency of bsqlite
-[ "$(cat pkg/.version 2>/dev/null)" = "$want" ] && [ -d .ref/blood/std ] && exit 0
+want=v0.0.25   # pkg/verify is only a test dependency of bsqlite and http
+[ "$(cat pkg/.version 2>/dev/null)" = "$want" ] && [ -d pkg/http ] && [ -d .ref/blood/std ] && exit 0
 src=${BLOOD_SRC:-$HOME/coding/blood/official/blood-code}
 git -C "$src" rev-parse -q --verify "$want^{commit}" >/dev/null 2>&1 || {
   echo "error: no $want in $src. Run: git clone --depth 1 -b $want https://github.com/anomalyco/blood.git DIR, then set BLOOD_SRC=DIR" >&2; exit 1; }
 rm -rf pkg.new; mkdir -p pkg.new .ref/blood
-git -C "$src" archive "$want" pkg/bsqlite pkg/time pkg/verify | tar x -C pkg.new --strip-components=1
+git -C "$src" archive "$want" pkg/{bsqlite,html,http,schedule,time,tls,verify} | tar x -C pkg.new --strip-components=1
 git -C "$src" archive "$want" std docs skills/blood LICENSE | tar x -C .ref/blood
 echo "$want" > pkg.new/.version
 rm -rf pkg; mv pkg.new pkg
