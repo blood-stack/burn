@@ -14,6 +14,16 @@ The table refreshes in place. Narrow the terminal to switch to cards.
 Press **Ctrl-C** to return to the shell. The first run can take a few seconds
 while Burn reads local usage and fetches quota.
 
+### In a browser
+
+```sh
+burn --serve
+```
+
+Open <http://127.0.0.1:8793>. Select a lane, press **Copy**, then **Escape** to close it.
+Stop the server with **Ctrl-C**: the page shows `Offline. Showing the last reading.` and
+recovers when you start it again.
+
 ## Smoke Test
 
 ```sh

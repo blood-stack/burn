@@ -1,7 +1,7 @@
 /// `burn`: command line, files, processes, SQLite and the watch loop.
 Package {
     name: "burn"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "burn.main"
     deps: [
         Dep { name: "burncore", caps: [.Fs] }

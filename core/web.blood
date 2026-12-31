@@ -264,7 +264,7 @@ priv fn web_lane(state: State, row: TableRow, backed_off: bool) -> WebLane {
         key: row.provider.clone()
         name: row.name.clone()
         best: web_first(row.best)
-        use_now: web_first(row.use_now)
+        use_now: abbrev_ds(web_first(row.use_now))
         status: status_text(row.status)
         tone: web_tone(row.status)
         throttled: backed_off

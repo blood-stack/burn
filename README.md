@@ -7,7 +7,7 @@
 *A recorded Claude and Codex case replayed with a fixed clock — a real terminal capture of
 Burn's output, not a live account reading.*
 
-[Install](#install-on-linux) · [Daily commands](#daily-cli-commands) · [Testing guide](docs/user/burn-testing.md) · [SQLite gate](docs/sqlite-gate.md) · [MIT license](LICENSE)
+[Web demo](https://bloodstack.dev/burn/) · [Install](#install-on-linux) · [Web dashboard](#web-dashboard) · [Daily commands](#daily-cli-commands) · [Testing guide](docs/user/burn-testing.md) · [SQLite gate](docs/sqlite-gate.md) · [MIT license](LICENSE)
 
 If you switch between Claude Code, Codex and OpenCode, a percentage alone is
 misleading. Half your quota left means something different with six hours to go
@@ -25,6 +25,7 @@ that rate you risk hitting the limit early.
 | [Blood 0.0.25](https://github.com/anomalyco/blood) | `app/`, `core/`, `golden/` | One native executable runs the dashboard and produces the same routing advice for scripts. |
 | Pure Blood SQLite reader | [docs/sqlite-gate.md](docs/sqlite-gate.md) | Reads OpenCode messages without linking a separate SQLite library. A binary cache keeps warm reads incremental. |
 | Terminal renderer | [`app/paint.blood`](app/paint.blood) | Writes only changed lines in a synchronized update. A background thread keeps quota fetches off the display loop. |
+| [PoraUI](https://github.com/Porabuild/PoraUI) on Blood 0.0.28 | `web/` | Draws the browser dashboard and its graphs from one WebAssembly file. |
 | [quota-axi](https://github.com/kunchenguid/quota-axi) and curl | build inputs | Use existing provider access for quota readings and fetch the free model catalog separately. |
 
 ## Install on Linux
@@ -36,7 +37,8 @@ works first. Its output may include account information.
 To build from this checkout, install the Blood 0.0.25 toolchain, Clang 19 or
 later and Python 3.11 or later. Set `BLOOD_SRC` to a local clone of the Blood
 compiler containing the `v0.0.25` tag. The build copies pinned packages from that
-clone.
+clone. `--install` also builds the web dashboard, which needs the Blood 0.0.28
+toolchain, `wasm-ld-19` and network access the first time.
 
 ```sh
 scripts/build --install
@@ -73,10 +75,39 @@ automatically.
 | `burn --for codex` | Print routing guidance formatted for Codex. |
 | `burn --help` | List roles, harnesses and the remaining flags. |
 
+## Web dashboard
+
+![Burn in a browser: lanes on the left, one open lane with its command and usage graph on the right](assets/web.png)
+
+*Invented data, as in the [public demo](https://bloodstack.dev/burn/).*
+
+```sh
+burn --serve
+```
+
+Open <http://127.0.0.1:8793>. Select a lane to see its windows and usage, and to
+copy its launch command. The page is read-only and refreshes every five seconds.
+
+Burn listens on this computer only. To reach it from your phone over Tailscale:
+
+```sh
+tailscale serve --bg --https=8444 http://127.0.0.1:8793
+```
+
+Use the HTTPS address: browsers block copying on plain HTTP. There is no login,
+so everyone your tailnet lets reach this machine can read the page. Do not use Tailscale Funnel,
+which would make it public.
+
+- Quota history starts empty. Burn records a sample every five minutes, only
+  while it runs, so closed periods show as gaps.
+- Claude has cost but no token counts. Burn cannot read local usage for Codex or
+  agy. Lanes with no price are left out of the cost graph.
+- Costs are estimates.
+
 ## Data and limits
 
 Burn reads the OpenCode database, Claude Code transcripts and the configured
-Codex model. It stores snapshots, usage caches, routing state and context under
+Codex model. It stores snapshots, quota history, usage caches, routing state and context under
 `~/.cache/burn`. Treat these files as private. Burn installs no daemon and does
 not change your model settings.
 
@@ -96,6 +127,8 @@ not change your model settings.
 ```sh
 blood test core app golden
 scripts/test-cli
+web/scripts/check
+node --test web/tests/host.mjs
 ```
 
 The first is the workspace suite. After building, `scripts/test-cli` checks 19

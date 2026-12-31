@@ -255,7 +255,7 @@ test "lanes match assemble_rows on every golden state" {
                 std.test.assert_eq_str("${id}: key", lane.key, row.provider)
                 std.test.assert_eq_str("${id}: ${row.provider} name", lane.name, row.name)
                 std.test.assert_eq_str("${id}: ${row.provider} best", lane.best, w_first(row.best))
-                std.test.assert_eq_str("${id}: ${row.provider} use_now", lane.use_now, w_first(row.use_now))
+                std.test.assert_eq_str("${id}: ${row.provider} use_now", lane.use_now, abbrev_ds(w_first(row.use_now)))
                 std.test.assert_eq_str("${id}: ${row.provider} status", lane.status, status_text(row.status))
                 std.test.assert_eq_str("${id}: ${row.provider} tone", lane.tone, w_tone(row.status))
                 std.test.assert_eq("${id}: ${row.provider} throttled", lane.throttled, backed[k])

@@ -1,5 +1,5 @@
 /// `burngolden`: test-only helpers that read `tests/golden` and compare JSON.
 Package {
     name: "burngolden"
-    version: "0.1.0"
+    version: "0.2.0"
 }

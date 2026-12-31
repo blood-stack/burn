@@ -57,7 +57,7 @@ pub fn main() -> u8 needs { std.sys.Threads, std.sys.Signals, std.sys.Stdio, std
     let argv = std.os.args()
     for flag in argv {
         if flag == "--help" || flag == "-h" { std.sys.Stdio.write_out(help())?; return 0 }
-        if flag == "--version" { std.sys.Stdio.write_out("burn 0.1.0\n")?; return 0 }
+        if flag == "--version" { std.sys.Stdio.write_out("burn 0.2.0\n")?; return 0 }
     }
     let a = match try parse(argv.view_of()) {
         .Ok(value) => value

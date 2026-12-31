@@ -327,7 +327,7 @@ Skipped: launching agents from the browser, a login, a background service, a lig
 
 ## Progress
 
-- [x] `setup`: `b7b3319`
+- [x] `setup`: commit `docs(plan): add burn-web`
 - [x] `web-gate`: `PASS web`, 1,052,943 Wasm bytes. Chrome draws the bars with WebGPU (NVIDIA, visible window) and
   Canvas 2D. Root tests on 0.0.25: core 88, app 76, golden 4, all passing. Headless Chrome here cannot capture
   WebGPU, so WebGPU pixel checks need a visible window. See `docs/postmortem/2026-12-31-web-gate-blank-page.md`.
@@ -335,4 +335,11 @@ Skipped: launching agents from the browser, a login, a background service, a lig
 - [x] `web-state`: 9 tests. A full 32-day history builds in 54 ms
 - [x] `web-view`: 25 tests. Screenshots at 390 and 1280 px found five defects the layout tests missed; all fixed
 - [x] `quota-history`: 8 tests. quota-axi has no opendesign entry, so that sample comes from the state
-- [ ] `web-serve`, `web-host`, `web-ship`
+- [x] `web-serve`: 10 server tests, 19 CLI cases. Start-up is unchanged: median 78.5 ms before, 78.2 ms after (60 runs each)
+- [x] `web-host`: 14 page tests, then Chrome with mouse, keyboard and touch
+- [x] `web-ship`: 0.2.0 installed and served on tailnet port 8444. All 72 live cells match the terminal
+
+Changes from the plan:
+- There is no `demo.mjs`. The demo is `web/fixtures/state.json`, whose values are invented; `publish.mjs` refuses anything else.
+- Lanes that record no cost use the flash price from the quota maths. Lanes with no price are left out of the cost graph.
+- The content policy also allows `img-src 'self' data:` for the inline icon.
