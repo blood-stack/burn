@@ -164,8 +164,8 @@ New done-checks cannot run until their files exist, so they are **unverified** t
 | **`web-view`** | eco | `web/app/{model,view,charts}.blood`, `web/app/view_tests.blood` | `web-gate` |
 | **`bskills-poraui`** | main | see card | `web-gate` |
 | **`quota-history`** | eco | `app/history.blood`, `app/history_tests.blood`, `app/reading.blood` | `web-state` |
-| **`web-serve`** | eco | `app/serve.blood`, `app/serve_tests.blood`, `app/{args,main}.blood` | `quota-history` |
-| **`web-host`** | eco | `web/host/{index.html,style.css,burn.js}`, `web/tests/host.mjs` | `web-view`, `web-serve` |
+| **`web-serve`** | eco | `app/serve.blood`, `app/serve_tests.blood`, `app/{args,main,live}.blood`, `scripts/{build,test-cli}` | `quota-history` |
+| **`web-host`** | eco | `web/host/{index.html,style.css,burn.js}`, `web/tests/host.mjs` | `web-view` (tests use a fake server, so it runs beside `web-serve`) |
 | **`web-ship`** | main | see card | all |
 
 ### `setup`
@@ -331,4 +331,8 @@ Skipped: launching agents from the browser, a login, a background service, a lig
 - [x] `web-gate`: `PASS web`, 1,052,943 Wasm bytes. Chrome draws the bars with WebGPU (NVIDIA, visible window) and
   Canvas 2D. Root tests on 0.0.25: core 88, app 76, golden 4, all passing. Headless Chrome here cannot capture
   WebGPU, so WebGPU pixel checks need a visible window. See `docs/postmortem/2026-12-31-web-gate-blank-page.md`.
-- [ ] `web-state`, `web-view`, `bskills-poraui`, `quota-history`, `web-serve`, `web-host`, `web-ship`
+- [x] `bskills-poraui`: bskills `bc5a605`, linux-config `90244847`; live skills in sync
+- [x] `web-state`: 9 tests. A full 32-day history builds in 54 ms
+- [x] `web-view`: 25 tests. Screenshots at 390 and 1280 px found five defects the layout tests missed; all fixed
+- [x] `quota-history`: 8 tests. quota-axi has no opendesign entry, so that sample comes from the state
+- [ ] `web-serve`, `web-host`, `web-ship`
