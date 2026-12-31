@@ -1,0 +1,68 @@
+/// Chart data prepared from one wire range. Built in `on`, only read in `draw`.
+namespace burnweb
+
+/// Whether any bucket of any quota line holds a recorded sample.
+priv fn has_quota(range: WebRange) -> bool {
+    for line in range.quota {
+        for value in line.left_pct {
+            if value.is_some() { return true }
+        }
+    }
+    false
+}
+
+/// Whether the prepared quota chart has a recorded value at all. Missing buckets stay gaps.
+priv fn quota_samples(data: poraui.ChartData) -> bool {
+    for s in 0..data.series() {
+        for i in 0..data.len() {
+            let v = data.value(s, i)
+            if v.is_finite() { return true }
+        }
+    }
+    false
+}
+
+/// Title of the usage graph for the chosen unit.
+priv fn usage_title(unit: Unit) -> str { if unit == .Cost { "Estimated cost" } else { "Tokens used" } }
+
+/// Position of a lane in the state's lane order, which fixes its chart colour.
+priv fn lane_slot(lanes: [WebLane], key: str) -> u64 {
+    let at = 0u64
+    for lane in lanes {
+        if lane.key == key { return at }
+        at = at + 1u64
+    }
+    at
+}
+
+/// Stacked usage per lane: tokens, or the estimated cost, one value per bucket.
+priv fn usage_data(doc: WebState, range: WebRange, unit: Unit, lane: str, t: poraui.theme.Theme) -> poraui.ChartData {
+    let series: Vec<poraui.ChartSeries> = []
+    for s in range.series {
+        if !lane.is_empty() && s.lane != lane { continue }
+        let slot = lane_slot(doc.lanes.view_of(), s.lane)
+        let values = if unit == .Cost { s.cost_usd.clone() } else { [n.to_f64() for n in s.tokens] }
+        series.push(poraui.ChartSeries { label: s.lane.clone(), values: move values, color: .Some(t.chart(slot)) })
+    }
+    let format: poraui.core.ChartFormat = if unit == .Cost { .Currency } else { .Compact }
+    poraui.ChartData.new(range.labels.clone(), move series, format)
+}
+
+/// Quota left per window, fixed to 0-100. A bucket with no recorded sample is a gap, never a zero.
+priv fn quota_data(doc: WebState, range: WebRange, lane: str, t: poraui.theme.Theme) -> poraui.ChartData {
+    let series: Vec<poraui.ChartSeries> = []
+    for line in range.quota {
+        if !lane.is_empty() && line.lane != lane { continue }
+        let values: Vec<f64> = []
+        for value in line.left_pct {
+            match value {
+                .Some(v) => values.push(v)
+                .None => values.push(std.f64.NAN)
+            }
+        }
+        let slot = lane_slot(doc.lanes.view_of(), line.lane)
+        series.push(poraui.ChartSeries { label: line.label.clone(), values: move values, color: .Some(t.chart(slot)) })
+    }
+    let data = poraui.ChartData.new(range.labels.clone(), move series, .Decimal)
+    data.with_unit("", "%").with_range(.Some(0.0), .Some(100.0))
+}

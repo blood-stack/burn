@@ -1,0 +1,370 @@
+/// The dashboard's behaviour: selection, ranges, units, copy and layout.
+namespace burnweb
+
+priv fn fixture() -> WebState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("fixtures/state.json")?
+    std.json.decode<WebState>(text)?
+}
+
+priv fn without_lane(doc: WebState, key: str) -> WebState {
+    let lanes: Vec<WebLane> = []
+    for lane in doc.lanes {
+        if lane.key != key { lanes.push(lane.clone()) }
+    }
+    WebState {
+        schema: 1, demo: doc.demo, generated_ts: doc.generated_ts + 1.0, updated: doc.updated.clone()
+        lanes: move lanes, ranges: doc.ranges.clone()
+    }
+}
+
+priv fn without_quota(doc: WebState) -> WebState {
+    let ranges: Vec<WebRange> = []
+    for r in doc.ranges {
+        let quota: Vec<WebQuotaLine> = []
+        for line in r.quota {
+            let blank: Vec<Option<f64>> = []
+            for _ in 0..line.left_pct.len() { blank.push(.None) }
+            quota.push(WebQuotaLine { lane: line.lane.clone(), window: line.window.clone(), label: line.label.clone(), left_pct: move blank })
+        }
+        ranges.push(WebRange { id: r.id.clone(), labels: r.labels.clone(), series: r.series.clone(), quota: move quota })
+    }
+    WebState { schema: 1, demo: doc.demo, generated_ts: doc.generated_ts, updated: doc.updated.clone(), lanes: doc.lanes.clone(), ranges: move ranges }
+}
+
+priv fn model(move doc: WebState) -> Model {
+    let s = new_model()
+    let cmds = ui.Cmds.new<Msg>()
+    ui.App.on(mut s, Msg.State { doc: move doc }, mut cmds)
+    move s
+}
+
+priv fn harness(move doc: WebState, width: f32, height: f32) -> poraui.scene.Harness<Model, Msg> {
+    let h = poraui.scene.Harness.open<Model, Msg>(model(move doc), width, height, true)
+    h.redraw()
+    move h
+}
+
+priv fn push(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) { ui.App.on(mut s, msg, mut cmds) }
+
+priv fn copy_text(s: Model) -> Option<str> { s.copy.clone() }
+
+priv fn lane_path(key: str) -> str { "page/body/content/board/lanes/$key/open" }
+
+test "a lane opens on click, closes on Escape and returns focus to the lane" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        assert h.click("page/body/content/board/lanes/zai/open")
+        assert h.model.selected == "zai"
+        h.redraw()
+        assert h.find("page/body/content/board/detail") is .Some(_)
+        h.key(.Escape)
+        h.redraw()
+        assert h.model.selected.is_empty()
+        assert h.find("page/body/content/board/detail") is .None
+        assert h.scene.focused() == poraui.scene.id("page/body/content/board/lanes/zai/open")
+    }
+}
+
+test "the Close button closes the detail and returns focus to the lane" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        assert h.click("page/body/content/board/lanes/claude/open")
+        assert h.model.selected == "claude"
+        h.redraw()
+        assert h.click("page/body/content/board/detail/head/close/action")
+        h.redraw()
+        assert h.model.selected.is_empty()
+        assert h.find("page/body/content/board/detail") is .None
+        assert h.scene.focused() == poraui.scene.id("page/body/content/board/lanes/claude/open")
+    }
+}
+
+test "range tabs rebuild the charts from the chosen buckets" {
+    provide { std.sys.Host } {
+        let s = model(fixture()?)
+        assert s.range == "24h" && s.usage.len() == 24 && s.usage.category(0) == "16:00"
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Range { id: "7d" }, mut cmds)
+        assert s.range == "7d" && s.usage.len() == 28 && s.usage.category(0) == "Fri 00:00"
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Range { id: "30d" }, mut cmds)
+        assert s.usage.len() == 30 && s.usage.category(0) == "Dec 2"
+    }
+}
+
+test "a unit switch changes the values and the cost title, keeping the selection" {
+    provide { std.sys.Host } {
+        let s = model(fixture()?)
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Select { key: "claude" }, mut cmds)
+        assert s.usage.series() == 1 && s.usage.name(0) == "claude"
+        assert s.usage.value(0, 0) == 0.0
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Unit { unit: Unit.Cost }, mut cmds)
+        let cost = s.usage.value(0, 0)
+        assert (cost - 0.6593).abs() < 0.0001
+        assert usage_title(Unit.Cost) == "Estimated cost"
+        assert s.selected == "claude"
+    }
+}
+
+test "a poll keeps the open lane and the hidden series" {
+    provide { std.sys.Host } {
+        let s = model(fixture()?)
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Select { key: "opendesign" }, mut cmds)
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Usage { event: .Toggle { index: 0 } }, mut cmds)
+        assert !s.usage_state.is_visible(0)
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.State { doc: fixture()? }, mut cmds)
+        assert s.selected == "opendesign"
+        assert s.usage.series() == 1 && s.usage.name(0) == "opendesign"
+        assert !s.usage_state.is_visible(0)
+    }
+}
+
+test "an unchanged range does not rebuild the charts through draw" {
+    provide { std.sys.Host } {
+        let s = model(fixture()?)
+        refresh(mut s)
+        let before = std.perf.heap_allocs()
+        refresh(mut s)
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+test "a vanished lane closes its detail" {
+    provide { std.sys.Host } {
+        let doc = fixture()?
+        let h = harness(doc.clone(), 1280.0, 1200.0)
+        assert h.click("page/body/content/board/lanes/claude/open")
+        assert h.model.selected == "claude"
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut h.model, Msg.State { doc: without_lane(doc, "claude") }, mut cmds)
+        h.redraw()
+        assert h.model.selected.is_empty()
+        assert h.find("page/body/content/board/detail") is .None
+    }
+}
+
+test "copy offers exactly the lane command" {
+    provide { std.sys.Host } {
+        let s = model(fixture()?)
+        assert copy_text(s) is .None
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Select { key: "zai" }, mut cmds)
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Copy, mut cmds)
+        let copied = copy_text(s)
+        assert copied is .Some(_)
+        if copied is .Some(text) { assert text == "opencode --model zai-coding-plan/glm-5.4" }
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Copied, mut cmds)
+        assert !s.copy_failed
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.CopyFailed, mut cmds)
+        assert s.copy_failed
+        assert s.doc is .Some(_)
+    }
+}
+
+test "copy without an open lane fails instead of inventing a command" {
+    provide { std.sys.Host } {
+        let s = model(fixture()?)
+        let cmds = ui.Cmds.new<Msg>()
+        push(mut s, Msg.Copy, mut cmds)
+        assert copy_text(s) is .None
+        assert s.copy_failed
+    }
+}
+
+test "an unsampled bucket stays missing and a recorded one keeps its value" {
+    provide { std.sys.Host } {
+        let doc = fixture()?
+        assert has_quota(doc.ranges[0].clone())
+        let s = model(doc)
+        assert quota_samples(s.quota)
+        assert s.quota.series() == 10
+        assert !s.quota.value(0, 0).is_finite()
+        assert s.quota.value(0, 12) == 100.0
+    }
+}
+
+test "no recorded quota shows the empty state instead of a flat zero line" {
+    provide { std.sys.Host } {
+        let blank = without_quota(fixture()?)
+        assert !has_quota(blank.ranges[0].clone())
+        let h = harness(blank, 1280.0, 1200.0)
+        assert h.find("page/body/content/graphs/quota-empty") is .Some(_)
+        assert h.find("page/body/content/graphs/quota/plot") is .None
+    }
+}
+
+test "a recorded sample stays on its bucket and the rest stay missing" {
+    provide { std.sys.Host } {
+        let line = WebQuotaLine {
+            lane: "zai", window: "five_hour", label: "z.ai 5h"
+            left_pct: [Option<f64>.None, .Some(50.0), .None]
+        }
+        let range = WebRange { id: "3h", labels: ["a", "b", "c"], series: [], quota: [line] }
+        let doc = fixture()?
+        let quota = quota_data(doc, range, "", poraui.theme.Theme.dark())
+        assert quota.len() == 3 && quota.series() == 1
+        assert !quota.value(0, 0).is_finite()
+        assert quota.value(0, 1) == 50.0
+        assert !quota.value(0, 2).is_finite()
+    }
+}
+
+test "the offline alert keeps the last reading on screen" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        h.model.offline = true
+        h.redraw()
+        assert h.find("page/body/content/offline") is .Some(_)
+        assert h.find("page/body/content/board/lanes") is .Some(_)
+    }
+}
+
+test "every lane in the shared fixture is one focusable button" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        assert !h.speak("page/body/content/board/lanes/zai/open").is_empty()
+        assert h.speak("page/body/content/board/lanes/zai/open").contains("z.ai")
+        for key in ["opencode-free", "agy", "zai", "codex", "opendesign", "claude", "opencode-go"] {
+            assert h.find(lane_path(key)) is .Some(_)
+        }
+    }
+}
+
+test "lanes never overlap the header, the graphs or each other at four widths" {
+    provide { std.sys.Host } {
+        let doc = fixture()?
+        for w in [390.0f32, 768.0f32, 1280.0f32, 1440.0f32] {
+            let h = harness(doc.clone(), w, 1400.0)
+            let .Some(body) = h.find("page/body") else { assert false }
+            assert body.x >= 0.0 && body.x + body.w <= w + 0.5
+            let .Some(head) = h.find("page/body/content/head") else { assert false }
+            let .Some(lanes) = h.find("page/body/content/board/lanes") else { assert false }
+            let .Some(graphs) = h.find("page/body/content/graphs") else { assert false }
+            assert graphs.y >= lanes.y + lanes.h - 0.5
+            assert head.y + head.h <= lanes.y + 0.5
+            assert head.x + head.w <= body.x + body.w + 0.5
+            assert graphs.x + graphs.w <= body.x + body.w + 0.5
+            let last = lane_path("opencode-go")
+            let .Some(tail) = h.find(last) else { assert false }
+            assert tail.y >= lanes.y && tail.y + tail.h <= lanes.y + lanes.h + 0.5
+            if w >= 900.0 {
+                assert h.find("page/body/content/board/lanes/head") is .Some(_)
+                assert h.find("page/body/content/board/lanes/zai/cells") is .Some(_)
+                assert h.find("page/body/content/board/lanes/zai/card") is .None
+            } else {
+                assert h.find("page/body/content/board/lanes/head") is .None
+                assert h.find("page/body/content/board/lanes/zai/card") is .Some(_)
+                assert h.find("page/body/content/board/lanes/zai/cells") is .None
+            }
+        }
+    }
+}
+
+test "the detail sits beside the lanes at 1200 and below them otherwise" {
+    provide { std.sys.Host } {
+        let doc = fixture()?
+        for w in [390.0f32, 768.0f32, 900.0f32, 1280.0f32, 1440.0f32] {
+            let h = harness(doc.clone(), w, 1600.0)
+            assert h.click(lane_path("codex"))
+            h.redraw()
+            let .Some(lanes) = h.find("page/body/content/board/lanes") else { assert false }
+            let detail_path = if w >= 1200.0 { "page/body/content/board/detail" } else { "page/body/content/board/lanes/detail" }
+            let .Some(detail) = h.find(detail_path) else { assert false }
+            let .Some(graphs) = h.find("page/body/content/graphs") else { assert false }
+            let .Some(body) = h.find("page/body") else { assert false }
+            assert detail.x >= body.x && detail.x + detail.w <= body.x + body.w + 0.5
+            if w >= 1200.0 {
+                assert detail.x >= lanes.x + lanes.w + 0.5
+                assert detail.y <= lanes.y + 0.5
+            } else {
+                assert detail.y >= lanes.y + 0.5
+                assert detail.x <= lanes.x + 0.5
+                assert detail.x + detail.w <= lanes.x + lanes.w + 0.5
+            }
+            assert detail.y + detail.h <= graphs.y + 0.5
+        }
+    }
+}
+
+test "the header tabs switch the range and the graphs follow" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        assert h.find("page/body/content/head/ranges") is .Some(_)
+        assert h.find("page/body/content/head/demo") is .Some(_)
+        assert h.click("page/body/content/head/ranges/items/#1")
+        h.redraw()
+        assert h.model.range == "7d"
+        assert h.model.usage.len() == 28
+        assert h.click("page/body/content/graphs/usage-head/units/items/#1")
+        h.redraw()
+        assert h.model.unit == .Cost
+        assert h.speak("page/body/content/graphs/usage/plot/action").contains("Estimated cost")
+    }
+}
+
+test "the detail copies the open lane's command and names what is missing" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        assert h.click(lane_path("opendesign"))
+        h.redraw()
+        assert h.speak("page/body/content/board/detail/command/text").contains("opencode --model opendesign/deepseek-v4.1-flash-eco")
+        assert h.click("page/body/content/board/detail/command/copy/action")
+        let copied = copy_text(h.model)
+        assert copied is .Some(_)
+        if copied is .Some(text) { assert text == "opencode --model opendesign/deepseek-v4.1-flash-eco" }
+        assert h.click(lane_path("claude"))
+        h.redraw()
+        assert h.speak("page/body/content/board/detail/usage-note").contains("Cost only")
+        assert h.find("page/body/content/board/detail/usage/plot") is .Some(_)
+    }
+}
+
+test "a stale reading shows a Stale chip and keeps its data" {
+    provide { std.sys.Host } {
+        let h = harness(fixture()?, 1280.0, 1200.0)
+        h.model.stale = true
+        h.redraw()
+        assert h.find("page/body/content/head/stale") is .Some(_)
+        assert h.find("page/body/content/board/lanes") is .Some(_)
+    }
+}
+
+test "a long cell value stays on one line inside its column" {
+    provide { std.sys.Host } {
+        let doc = fixture()?
+        let lanes: Vec<WebLane> = []
+        for lane in doc.lanes {
+            let row = lane.clone()
+            if lane.key == "zai" { row.best = "An extremely long best-for value that no column can hold" }
+            lanes.push(move row)
+        }
+        let state = WebState { schema: 1, demo: doc.demo, generated_ts: doc.generated_ts, updated: doc.updated.clone(), lanes: move lanes, ranges: doc.ranges.clone() }
+        let h = harness(state, 900.0, 1400.0)
+        let .Some(cells) = h.find("page/body/content/board/lanes/zai/cells") else { assert false }
+        let .Some(cell) = h.find("page/body/content/board/lanes/zai/cells/#1") else { assert false }
+        let .Some(text) = h.find("page/body/content/board/lanes/zai/cells/#1/best") else { assert false }
+        assert text.h <= 20.0
+        assert text.w <= cell.w + 0.5
+        assert cell.x >= cells.x && cell.x + cell.w <= cells.x + cells.w + 0.5
+        assert !h.speak("page/body/content/board/lanes/zai/open").contains("extremely")
+    }
+}
+
+test "the detail reports the last recorded sample, not the first or an invented zero" {
+    let line = WebQuotaLine {
+        lane: "zai", window: "five_hour", label: "z.ai 5h"
+        left_pct: [Option<f64>.None, .Some(50.0), .Some(40.0), .None]
+    }
+    let got = last_sample(line)
+    if got is .Some(last) { assert last == 40.0 } else { assert false }
+    let blank = WebQuotaLine { lane: "zai", window: "five_hour", label: "z.ai 5h", left_pct: [Option<f64>.None, .None] }
+    assert last_sample(blank) is .None
+}

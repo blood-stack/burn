@@ -1,19 +1,380 @@
-/// Everything the dashboard draws.
+/// Everything the dashboard draws: header, lanes, lane detail, graphs and states.
 namespace burnweb
+
+priv const RANGE_IDS: [str; 3] = ["24h", "7d", "30d"]
+
+/// The terminal's eight columns, in order.
+priv const COLUMNS: [str; 8] = ["Lane", "Best for", "Use now", "Left", "Resets", "Pace", "Burn", "Status"]
+
+/// Column share of the table's inner width, in the terminal's column order.
+priv const COLUMN_SHARES: [f32; 8] = [1.7, 1.05, 1.4, 1.5, 0.95, 1.1, 0.95, 1.0]
+
+/// Stable focus target of a lane button, wherever the lane is drawn.
+priv fn lane_id(key: str) -> ui.Id {
+    ui.key("page").child("body").child("content").child("board").child("lanes").child(key).child("open")
+}
+
+priv fn body_width(w: f32) -> f32 {
+    if w >= 1200.0 { std.f32.min(w - 32.0, 1180.0) } else { std.f32.min(w - 32.0, 900.0) }
+}
+
+/// Width the lanes have once the detail takes its own column beside them.
+priv fn lanes_width(w: f32) -> f32 {
+    let body = body_width(w)
+    if w >= 1200.0 { body - 376.0 } else { body }
+}
+
+/// One control normalised to the 0..1 a meter expects.
+priv fn fraction(pct: f64) -> f32 { std.f32.clamp(pct.to_f32() / 100.0, 0.0, 1.0) }
+
+/// `bad` is red, `ok` is green and everything else cautions in amber.
+priv fn tone_color(tone: str) -> poraui.core.Color {
+    if tone == "bad" { .Danger } else if tone == "ok" { .Success } else { .Warning }
+}
+
+/// What a screen reader hears for one lane button.
+priv fn spoken(lane: WebLane) -> str {
+    let out = lane.name.clone()
+    if lane.windows.len() > 0 {
+        out.push(", left ")
+        out.push(lane.windows[0].left)
+    }
+    out.push(", ")
+    out.push(lane.status)
+    out
+}
+
+/// One single-line table cell. Cap trim keeps every cell on its row instead of wrapping.
+priv fn line_text(mut v: ui.View<Msg>, key: str, value: str, t: poraui.theme.Theme, size: f32, muted: bool, face: u8) {
+    let c = if muted { t.muted } else { t.foreground }
+    let st = v.style(ui.Style {
+        color: .Some(poraui.ink(c))
+        font: ui.Font { size_pt: size, face, explicit_face: true }
+        text_trim: .Cap
+    })
+    v.text_box(key, value, .Fill, .Hug, st)
+}
+
+priv fn column_widths(inner: f32) -> [f32; 8] {
+    let widths: [f32; 8] = [0.0; 8]
+    let shares: f32 = 0.0
+    for i in 0..8u64 { shares += COLUMN_SHARES[i] }
+    let gaps: f32 = 7.0 * 8.0
+    let unit = std.f32.max(20.0, (inner - gaps) / shares)
+    for i in 0..8u64 { widths[i] = unit * COLUMN_SHARES[i] }
+    widths
+}
+
+/// Height of one table row: one line per window plus the meter under the first.
+priv fn lane_height(lane: WebLane) -> f32 {
+    let rows = std.num.max(1u64, lane.windows.len()).to_f32()
+    rows * 20.0 + 19.0
+}
+
+priv fn range_index(id: str) -> u64 {
+    for i in 0..3u64 { if RANGE_IDS[i] == id { return i } }
+    0u64
+}
+
+priv fn unit_index(unit: Unit) -> u64 { if unit == .Cost { 1u64 } else { 0u64 } }
+
+/// The last recorded sample of one quota line, or nothing when it was never recorded.
+priv fn last_sample(line: WebQuotaLine) -> Option<f64> {
+    let found: Option<f64> = .None
+    for value in line.left_pct {
+        if value is .Some(v) { found = .Some(v) }
+    }
+    found
+}
 
 priv fn draw(s: Model, mut v: ui.View<Msg>) {
     let t = s.theme
+    let w = v.width()
     poraui.page(mut v, "page", t) { mut v =>
-        v.col("body", ui.Box { w: .Fixed(std.f32.min(v.width() - 32.0, 900.0)), gap: 16.0 }) { mut v =>
-            if s.doc is .Some(doc) && doc.lanes.len() > 0 && doc.lanes[0].windows.len() > 0 {
-                let lane = doc.lanes[0]
-                poraui.heading(mut v, "name", lane.name, t, .H2)
-                poraui.meter(mut v, "left", "Quota left", lane.windows[0].left_pct.to_f32(), t, poraui.Progress {})
-                let spec = poraui.Chart { stretch: true, stack: .Sum }
-                poraui.bar_chart(mut v, "usage", "Tokens", s.usage, s.usage_state, t, spec) { event => Msg.Usage { event } }
-            } else {
-                poraui.text(mut v, "wait", "Loading", t, poraui.Text {})
+        v.col("body", ui.Box { w: .Fixed(body_width(w)), h: .Fill, style: v.style(ui.Style { bg: .Some(poraui.ink(t.background)) }) }) { mut v =>
+            v.scroll("content", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                header(s, mut v)
+                if s.doc is .Some(doc) {
+                    notices(s, mut v)
+                    board(s, mut v, doc.clone())
+                    graphs(s, mut v)
+                } else {
+                    loading(mut v, t)
+                }
             }
+        }
+    }
+}
+
+priv fn header(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let items: [poraui.Item; 3] = [
+        poraui.Item { key: "24h", label: "24h" }
+        poraui.Item { key: "7d", label: "7d" }
+        poraui.Item { key: "30d", label: "30d" }
+    ]
+    v.row("head", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        poraui.heading(mut v, "title", "burn", t, .H1)
+        if s.doc is .Some(doc) {
+            poraui.text(mut v, "updated", doc.updated.clone(), t, poraui.Text { size: t.font_xs, muted: true })
+            if doc.demo { poraui.chip(mut v, "demo", "Demo data", t, poraui.Chip { color: .Accent }) }
+        }
+        if s.stale { poraui.chip(mut v, "stale", "Stale", t, poraui.Chip { color: .Warning }) }
+        v.spacer("space", .Fill, .Hug)
+        poraui.tabs(mut v, "ranges", items, range_index(s.range), t, poraui.Tabs { size: .Sm }, { n => Msg.Range { id: RANGE_IDS[n.index].clone() } })
+    }
+}
+
+priv fn notices(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    if s.offline {
+        poraui.alert(mut v, "offline", t, poraui.Alert { title: "Offline. Showing the last reading.", color: .Warning }, .None)
+    }
+    if s.copy_failed {
+        poraui.text(mut v, "copy-failed", "Copy blocked. Select the command and copy it.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill })
+    }
+}
+
+priv fn loading(mut v: ui.View<Msg>, t: poraui.theme.Theme) {
+    let width = poraui.available_width(mut v)
+    v.col("loading", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        for i in 0..3u64 { poraui.skeleton(mut v, "row-${i}", t, width, 44.0) }
+    }
+}
+
+priv fn board(s: Model, mut v: ui.View<Msg>, doc: WebState) {
+    let wide = v.width() >= 1200.0
+    if wide {
+        v.row("board", ui.Box { w: .Fill, gap: 16.0, align: .Start }) { mut v =>
+            lanes(s, mut v, doc.clone(), true)
+            if open_lane(s) is .Some(lane) { detail(s, mut v, lane, doc) }
+        }
+    } else {
+        v.col("board", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            lanes(s, mut v, doc, false)
+        }
+    }
+}
+
+priv fn lanes(s: Model, mut v: ui.View<Msg>, doc: WebState, wide: bool) {
+    let t = s.theme
+    let w = v.width()
+    let table = w >= 900.0
+    let widths = column_widths(lanes_width(w) - 32.0)
+    v.col("lanes", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        if table { table_head(mut v, t, widths) }
+        let backing_off = false
+        for lane in doc.lanes {
+            if lane.throttled && !backing_off {
+                backing_off = true
+                back_off(mut v, t)
+            }
+            let open = s.selected == lane.key
+            if table { lane_row(s, mut v, lane.clone(), widths) } else { lane_card(s, mut v, lane.clone()) }
+            if !wide && open { detail(s, mut v, lane, doc.clone()) }
+        }
+    }
+}
+
+priv fn back_off(mut v: ui.View<Msg>, t: poraui.theme.Theme) {
+    poraui.text(mut v, "back-off", "Back off: throttled", t, poraui.Text { size: t.font_xs, face: ui.FACE_MEDIUM, color: .Some(t.danger) })
+}
+
+priv fn table_head(mut v: ui.View<Msg>, t: poraui.theme.Theme, widths: [f32; 8]) {
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        for i in 0..8u64 {
+            v.col_ix(i, ui.Box { w: .Fixed(widths[i]) }) { mut v =>
+                line_text(mut v, "label", COLUMNS[i].clone(), t, t.font_xs, true, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+/// One lane's cells share a single button: Tab reaches it, Enter opens it, a click opens it.
+priv fn lane_row(s: Model, mut v: ui.View<Msg>, lane: WebLane, widths: [f32; 8]) {
+    let t = s.theme
+    let key = lane.key.clone()
+    let open = s.selected == lane.key
+    let h = lane_height(lane)
+    let surface: Option<ui.Color> = if open { .Some(poraui.ink(t.surface)) } else { .None }
+    let st = v.style(ui.Style {
+        bg: surface
+        hover_bg: .Some(poraui.ink(t.fill))
+        pressed_bg: .Some(poraui.ink(t.fill_hover))
+        radius: 8.0, pad: ui.Insets.zero()
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+        v.button_box("open", "", .Fill, .Fill, st, Msg.Select { key: key.clone() })
+        v.describe_label(spoken(lane.clone()))
+        v.describe(if open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if open { v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(poraui.ink(t.accent)), radius: 1.0 }) }) }
+        v.row("cells", ui.Box { w: .Fill, h: .Fixed(h), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            v.decorative()
+            v.col_ix(0, ui.Box { w: .Fixed(widths[0]) }) { mut v =>
+                line_text(mut v, "name", lane.name.clone(), t, t.font_xs, false, ui.FACE_MEDIUM)
+            }
+            v.col_ix(1, ui.Box { w: .Fixed(widths[1]) }) { mut v =>
+                line_text(mut v, "best", lane.best.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+            }
+            v.col_ix(2, ui.Box { w: .Fixed(widths[2]) }) { mut v =>
+                line_text(mut v, "use", lane.use_now.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+            }
+            v.col_ix(3, ui.Box { w: .Fixed(widths[3]), gap: 1.0 }) { mut v =>
+                let n = 0u64
+                for win in lane.windows {
+                    line_text(mut v, "left-${n}", win.left.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+                    n = n + 1u64
+                }
+                if lane.windows.len() > 0 {
+                    poraui.meter(mut v, "meter", "", fraction(lane.windows[0].left_pct), t, poraui.Progress { width: widths[3] - 8.0, height: 5.0, show_value: false })
+                }
+            }
+            v.col_ix(4, ui.Box { w: .Fixed(widths[4]) }) { mut v =>
+                let n = 0u64
+                for win in lane.windows {
+                    line_text(mut v, "resets-${n}", win.resets.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+                    n = n + 1u64
+                }
+            }
+            v.col_ix(5, ui.Box { w: .Fixed(widths[5]) }) { mut v =>
+                let n = 0u64
+                for win in lane.windows {
+                    line_text(mut v, "pace-${n}", win.pace.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+                    n = n + 1u64
+                }
+            }
+            v.col_ix(6, ui.Box { w: .Fixed(widths[6]) }) { mut v =>
+                let n = 0u64
+                for win in lane.windows {
+                    line_text(mut v, "burn-${n}", win.burn.clone(), t, t.font_xs, false, ui.FACE_REGULAR)
+                    n = n + 1u64
+                }
+            }
+            v.col_ix(7, ui.Box { w: .Fixed(widths[7]) }) { mut v =>
+                poraui.chip(mut v, "status", lane.status.clone(), t, poraui.Chip { color: tone_color(lane.tone), size: .Sm })
+            }
+        }
+    }
+}
+
+/// One lane as a card below 900 px: the same cells, stacked.
+priv fn lane_card(s: Model, mut v: ui.View<Msg>, lane: WebLane) {
+    let t = s.theme
+    let key = lane.key.clone()
+    let open = s.selected == lane.key
+    let rows = std.num.max(1u64, lane.windows.len()).to_f32()
+    let h = rows * 18.0 + 110.0
+    let surface: Option<ui.Color> = if open { .Some(poraui.ink(t.surface)) } else { .None }
+    let st = v.style(ui.Style {
+        bg: surface
+        hover_bg: .Some(poraui.ink(t.fill))
+        pressed_bg: .Some(poraui.ink(t.fill_hover))
+        radius: 10.0, pad: ui.Insets.zero()
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+        v.button_box("open", "", .Fill, .Fill, st, Msg.Select { key: key.clone() })
+        v.describe_label(spoken(lane.clone()))
+        v.describe(if open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("card", ui.Box { w: .Fill, h: .Fixed(h), gap: 2.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            v.decorative()
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                poraui.text(mut v, "name", lane.name.clone(), t, poraui.Text { size: t.font_sm, face: ui.FACE_MEDIUM })
+                poraui.chip(mut v, "status", lane.status.clone(), t, poraui.Chip { color: tone_color(lane.tone), size: .Sm })
+                v.spacer("space", .Fill, .Hug)
+            }
+            line_text(mut v, "about", "Best for ${lane.best}, use ${lane.use_now}", t, t.font_xs, true, ui.FACE_REGULAR)
+            poraui.meter(mut v, "meter", if lane.windows.len() > 0 { lane.windows[0].left.clone() } else { "" }, if lane.windows.len() > 0 { fraction(lane.windows[0].left_pct) } else { 0.0 }, t, poraui.Progress { width: poraui.available_width(mut v), height: 6.0 })
+            v.row("meta", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                let n = 0u64
+                for win in lane.windows {
+                    line_text(mut v, "cell-${n}", "${win.label} · resets ${win.resets} · ${win.pace} · ${win.burn}", t, t.font_xs, true, ui.FACE_REGULAR)
+                    n = n + 1u64
+                }
+            }
+        }
+    }
+}
+
+/// The open lane: every window, the command, the quota lines and the notes.
+priv fn detail(s: Model, mut v: ui.View<Msg>, lane: WebLane, doc: WebState) {
+    let t = s.theme
+    let wide = v.width() >= 1200.0
+    let sizing: ui.Sizing = if wide { .Fixed(360.0) } else { .Fill }
+    v.col("detail", ui.Box { w: sizing, gap: 10.0, pad: ui.Insets.all(14.0), style: v.style(ui.Style { bg: .Some(poraui.ink(t.surface)), radius: 12.0 }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Close)
+        v.row("head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            poraui.heading(mut v, "name", lane.name.clone(), t, .H3)
+            poraui.chip(mut v, "status", lane.status.clone(), t, poraui.Chip { color: tone_color(lane.tone) })
+            v.spacer("space", .Fill, .Hug)
+            poraui.close_button(mut v, "close", "Close lane detail", t, Msg.Close)
+        }
+        for i in 0..lane.windows.len() {
+            window_row(mut v, lane.windows[i].clone(), i, t)
+        }
+        v.row("command", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            poraui.text(mut v, "text", lane.command.clone(), t, poraui.Text { size: t.font_xs, face: ui.FACE_MONO, width: .Fill })
+            poraui.button(mut v, "copy", "Copy", t, poraui.Button { variant: .Secondary, size: .Sm, icon: .Some(.Copy) }, Msg.Copy)
+        }
+        if !lane.usage_note.is_empty() {
+            poraui.text(mut v, "usage-note", lane.usage_note.clone(), t, poraui.Text { size: t.font_xs, muted: true, width: .Fill })
+        }
+        let bars = poraui.Chart { stretch: true, height: 160.0, stack: .Sum, legend: false, bar_width: 10.0 }
+        poraui.bar_chart(mut v, "usage", usage_title(s.unit), s.usage, s.usage_state, t, bars) { event => Msg.Usage { event } }
+        quota_lines(mut v, lane.clone(), doc, s.range.clone(), t)
+    }
+}
+
+priv fn window_row(mut v: ui.View<Msg>, win: WebWindow, index: u64, t: poraui.theme.Theme) {
+    v.col_ix(index, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            poraui.text(mut v, "label", win.label.clone(), t, poraui.Text { size: t.font_xs, face: ui.FACE_MEDIUM })
+            v.spacer("space", .Fill, .Hug)
+            poraui.text(mut v, "left", win.left.clone(), t, poraui.Text { size: t.font_xs, muted: true })
+        }
+        poraui.meter(mut v, "meter", "", fraction(win.left_pct), t, poraui.Progress { width: poraui.available_width(mut v), height: 5.0, show_value: false })
+        poraui.text(mut v, "below", "Resets ${win.resets} · pace ${win.pace} · burn ${win.burn}", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill })
+    }
+}
+
+priv fn quota_lines(mut v: ui.View<Msg>, lane: WebLane, doc: WebState, id: str, t: poraui.theme.Theme) {
+    let .Some(range) = open_range(doc, id) else { return }
+    v.col("quota", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        poraui.text(mut v, "title", "Quota left", t, poraui.Text { size: t.font_xs, face: ui.FACE_MEDIUM })
+        let shown = 0u64
+        for line in range.quota {
+            if line.lane != lane.key { continue }
+            let value = last_sample(line.clone())
+            let text = if value is .Some(sample) { "${line.label} ${std.f64.round(sample).to_u64()}%" } else { "${line.label} · no sample yet" }
+            poraui.text(mut v, "line-${shown}", text, t, poraui.Text { size: t.font_xs, muted: true, width: .Fill })
+            shown = shown + 1u64
+        }
+        if shown == 0u64 {
+            poraui.text(mut v, "none", "No quota windows for this lane.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill })
+        }
+    }
+}
+
+priv fn graphs(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let units: [poraui.Item; 2] = [
+        poraui.Item { key: "tokens", label: "Tokens" }
+        poraui.Item { key: "cost", label: "Cost" }
+    ]
+    let recorded = quota_samples(s.quota)
+    v.col("graphs", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("usage-head", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            poraui.heading(mut v, "title", usage_title(s.unit), t, .H3)
+            v.spacer("space", .Fill, .Hug)
+            poraui.tabs(mut v, "units", units, unit_index(s.unit), t, poraui.Tabs { size: .Sm }, { n => Msg.Unit { unit: if n.index == 1u64 { Unit.Cost } else { Unit.Tokens } } })
+        }
+        let bars = poraui.Chart { stretch: true, height: 240.0, stack: .Sum, bar_width: 18.0 }
+        poraui.bar_chart(mut v, "usage", usage_title(s.unit), s.usage, s.usage_state, t, bars) { event => Msg.Usage { event } }
+        poraui.heading(mut v, "quota-title", "Quota left", t, .H4)
+        if recorded {
+            let lines = poraui.Chart { stretch: true, height: 200.0, points: true, ticks: .Some(4) }
+            poraui.line_chart(mut v, "quota", "Quota left", s.quota, s.quota_state, t, lines) { event => Msg.Quota { event } }
+        } else {
+            poraui.text(mut v, "quota-empty", "No quota history yet. Burn records a sample every 5 minutes while it runs.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill })
         }
     }
 }

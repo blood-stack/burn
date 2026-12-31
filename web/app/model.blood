@@ -1,13 +1,39 @@
 /// The dashboard's state and messages.
 namespace burnweb
 
+/// Which number of every bucket the usage graph shows.
+@derive(Copy, Eq)
+priv enum Unit { Tokens, Cost }
+
 priv enum Msg {
+    /// One reading from `burn --serve` or the demo document.
     State { doc: WebState }
+    /// The last poll failed. The last reading stays on screen.
     Offline
+    /// The last recording is over 90 seconds old.
     Stale
+    /// The page put the pending command on the clipboard.
     Copied
+    /// The clipboard refused the write.
     CopyFailed
+    Select { key: str }
+    Close
+    Range { id: str }
+    Unit { unit: Unit }
+    /// Expose the open lane's command for the page to copy.
+    Copy
     Usage { event: poraui.ChartEvent }
+    Quota { event: poraui.ChartEvent }
+}
+
+/// What the cached charts were built from. A message that changes none of it rebuilds nothing.
+@derive(Eq)
+priv struct Built {
+    rev: u64 = 0u64
+    range: str = ""
+    unit: Unit = .Tokens
+    lane: str = ""
+    ready: bool = false
 }
 
 priv struct Model {
@@ -15,8 +41,20 @@ priv struct Model {
     doc: Option<WebState> = .None
     /// Command text waiting for the page to put on the clipboard.
     copy: Option<str> = .None
+    /// The lane whose detail is open, empty when closed.
+    selected: str = ""
+    range: str = "24h"
+    unit: Unit = .Tokens
+    /// Counts accepted readings, so an unchanged poll never rebuilds the charts.
+    rev: u64 = 0u64
+    offline: bool = false
+    stale: bool = false
+    copy_failed: bool = false
     usage: poraui.ChartData
     usage_state: poraui.ChartState
+    quota: poraui.ChartData
+    quota_state: poraui.ChartState
+    built: Built = Built {}
 }
 
 /// The house palette over PoraUI's dark theme. See bskills blood-ux tokens.md.
@@ -32,25 +70,103 @@ priv fn house_theme() -> poraui.theme.Theme {
     }.resolve()
 }
 
-priv fn usage_data(range: WebRange) -> poraui.ChartData {
-    let series = [poraui.ChartSeries { label: s.lane.clone(), values: [n.to_f64() for n in s.tokens] } for s in range.series]
-    poraui.ChartData.new(range.labels.clone(), move series, .Compact)
+priv fn new_model() -> Model {
+    Model {
+        theme: house_theme()
+        usage: poraui.ChartData.new([], [], .Compact)
+        usage_state: poraui.ChartState.new()
+        quota: poraui.ChartData.new([], [], .Decimal)
+        quota_state: poraui.ChartState.new()
+    }
 }
 
-priv fn new_model() -> Model {
-    Model { theme: house_theme(), usage: poraui.ChartData.new([], [], .Compact), usage_state: poraui.ChartState.new() }
+/// The lane the model has open, if it is still in the reading.
+priv fn open_lane(s: Model) -> Option<WebLane> {
+    if s.doc is .Some(doc) && !s.selected.is_empty() {
+        let slot = lane_slot(doc.lanes.view_of(), s.selected)
+        if slot < doc.lanes.len() { return .Some(doc.lanes[slot].clone()) }
+    }
+    .None
+}
+
+/// The selected range, or the first one when the id is unknown.
+priv fn open_range(doc: WebState, id: str) -> Option<WebRange> {
+    for range in doc.ranges {
+        if range.id == id { return .Some(range.clone()) }
+    }
+    .None
+}
+
+/// Rebuild the two charts exactly when the reading, range, unit or selection changed.
+priv fn refresh(mut s: Model) {
+    if s.built.ready && s.built.rev == s.rev && s.built.range == s.range && s.built.unit == s.unit && s.built.lane == s.selected {
+        return
+    }
+    if s.doc is .None { return }
+    let doc = s.doc.clone()
+    let .Some(state) = doc else { return }
+    let .Some(range) = open_range(state, s.range) else { return }
+    let built = Built { rev: s.rev, range: s.range.clone(), unit: s.unit, lane: s.selected.clone(), ready: true }
+    let t = s.theme
+    s.usage = usage_data(state, range, s.unit, s.selected, t)
+    s.quota = quota_data(state, range, s.selected, t)
+    s.built = built
 }
 
 impl ui.App<Msg> for Model {
     fn draw(s: Model, mut v: ui.View<Msg>) { draw(s, mut v) }
-    fn on(mut s: Model, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         match msg {
             .State { doc } => {
-                if doc.ranges.len() > 0 { s.usage = usage_data(doc.ranges[0]) }
+                s.stale = false
+                s.offline = false
+                s.rev = s.rev + 1u64
+                if !s.selected.is_empty() {
+                    let still = false
+                    for lane in doc.lanes {
+                        if lane.key == s.selected { still = true }
+                    }
+                    if !still { s.selected.clear() }
+                }
                 s.doc = .Some(doc.clone())
+                refresh(mut s)
+            }
+            .Offline => s.offline = true
+            .Stale => s.stale = true
+            .Copied => s.copy_failed = false
+            .CopyFailed => s.copy_failed = true
+            .Select { key } => {
+                if s.selected != key {
+                    // The filtered graphs hold a different set of series, so start them clean.
+                    s.selected = key.clone()
+                    s.usage_state = poraui.ChartState.new()
+                    s.quota_state = poraui.ChartState.new()
+                }
+                s.copy_failed = false
+                refresh(mut s)
+            }
+            .Close => {
+                let back = s.selected.clone()
+                s.selected.clear()
+                s.copy_failed = false
+                refresh(mut s)
+                if !back.is_empty() { cmds.focus(lane_id(back)) }
+            }
+            .Range { id } => {
+                if s.range != id { s.range = id.clone(); s.copy_failed = false; refresh(mut s) }
+            }
+            .Unit { unit } => if s.unit != unit { s.unit = unit; refresh(mut s) }
+            .Copy => {
+                if open_lane(s) is .Some(lane) {
+                    s.copy = .Some(lane.command.clone())
+                    s.copy_failed = false
+                } else {
+                    s.copy = .None
+                    s.copy_failed = true
+                }
             }
             .Usage { event } => s.usage_state.apply(event)
-            _ => {}
+            .Quota { event } => s.quota_state.apply(event)
         }
     }
 }
