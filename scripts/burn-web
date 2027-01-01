@@ -1,0 +1,21 @@
+#!/bin/sh
+# burn-web - serve Burn's web dashboard with live readings from any directory.
+# Installed by symlinking into ~/.local/bin; symlink-aware so it finds the repo.
+set -eu
+
+self=$(readlink -f -- "$0")
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+repo=${BURN_WEB_REPO:-$here/..}
+
+if [ ! -f "$repo/scripts/serve.mjs" ]; then
+  echo "burn-web: cannot find scripts/serve.mjs in $repo" >&2
+  echo "burn-web: set BURN_WEB_REPO to the burn checkout" >&2
+  exit 3
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "burn-web: node is not on PATH; install Node 22 or later" >&2
+  exit 3
+fi
+
+exec node "$repo/scripts/serve.mjs" "$@"

@@ -88,7 +88,19 @@ burn --serve
 Open <http://127.0.0.1:8793>. Select a lane to see its windows and usage, and to
 copy its launch command. The page is read-only and refreshes every five seconds.
 
-Burn listens on this computer only. To reach it from your phone over Tailscale:
+Burn listens on this computer only. For a link that answers from a phone on
+mobile data, use the launcher, which runs `burn --serve` behind a loopback
+proxy bound to `0.0.0.0` and prints both URLs:
+
+```sh
+burn-web                        # any directory, after linking scripts/burn-web into ~/.local/bin
+pns                             # in this checkout: serve-web -> npm run dev -> the same launcher
+burn-web --json                 # one machine-readable line: url, tailnetUrl, both statuses
+```
+
+The launcher picks a free port, proves the local and tailnet `/api/state` URLs
+answer before reporting ready, and stops `burn` on Ctrl-C. Alternatively, put
+Burn behind Tailscale Serve:
 
 ```sh
 tailscale serve --bg --https=8444 http://127.0.0.1:8793

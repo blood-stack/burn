@@ -1,0 +1,9 @@
+{
+  "name": "burn-web",
+  "private": true,
+  "description": "Local launcher for Burn's web dashboard, wired so `pns` works in this repo.",
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "start": "node scripts/serve.mjs"
+  }
+}
